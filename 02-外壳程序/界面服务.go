@@ -219,6 +219,8 @@ func (s *界面服务) 更新(w http.ResponseWriter, r *http.Request) {
 	switch 请求.Action {
 	case "apply":
 		go s.流程.开始更新()
+	case "cancel":
+		取消更新()
 	default:
 		go s.流程.检查更新()
 	}
