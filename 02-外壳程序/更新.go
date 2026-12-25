@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -304,7 +306,182 @@ func 文件摘要(路径 string) (string, error) {
 	return hex.EncodeToString(哈希.Sum(nil)), nil
 }
 
+const (
+	下载分段数 = 8
+	分段最小量 = 768 * 1024
+	单段重试   = 4
+)
+
+// 下载 多连接分段拉取：单连接被限速时靠并发把速度拉起来。
+// 服务器不支持 Range 或文件较小时退回单连接下载。
 func 下载(地址, 目标 string, 总长 int64, 回调 func(float64)) error {
+	长度, 可分段 := 探测分段(地址)
+	if !可分段 || 长度 <= 0 {
+		return 单流下载(地址, 目标, 总长, 回调)
+	}
+	if 回调 != nil {
+		回调(0)
+	}
+
+	文件, err := os.Create(目标)
+	if err != nil {
+		return err
+	}
+	defer 文件.Close()
+	if err := 文件.Truncate(长度); err != nil {
+		return err
+	}
+
+	段数 := 下载分段数
+	if 长度/int64(段数) < 分段最小量 {
+		段数 = int(长度/分段最小量) + 1
+		if 段数 < 1 {
+			段数 = 1
+		}
+	}
+
+	var 已读 int64
+	报告 := func(增量 int64) {
+		n := atomic.AddInt64(&已读, 增量)
+		if 回调 != nil {
+			回调(float64(n) * 100 / float64(长度))
+		}
+	}
+
+	错 := make(chan error, 段数)
+	var 组 sync.WaitGroup
+	步长 := (长度 + int64(段数) - 1) / int64(段数)
+	for i := 0; i < 段数; i++ {
+		起 := int64(i) * 步长
+		止 := 起 + 步长 - 1
+		if 止 >= 长度 {
+			止 = 长度 - 1
+		}
+		if 起 > 止 {
+			break
+		}
+		组.Add(1)
+		go func(起, 止 int64) {
+			defer 组.Done()
+			if err := 拉取分段(地址, 文件, 起, 止, 报告); err != nil {
+				错 <- err
+			}
+		}(起, 止)
+	}
+	组.Wait()
+	close(错)
+	for err := range 错 {
+		return fmt.Errorf("分段下载失败：%v", err)
+	}
+	_ = 文件.Sync()
+	return nil
+}
+
+// 探测分段 用 0-0 的范围请求确认服务器支持断点分段并取回总长度。
+func 探测分段(地址 string) (int64, bool) {
+	请求, err := http.NewRequest("GET", 地址, nil)
+	if err != nil {
+		return 0, false
+	}
+	请求.Header.Set("Range", "bytes=0-0")
+	请求.Header.Set("User-Agent", "40HX-Unlock-Tool")
+	客户端 := &http.Client{Timeout: 20 * time.Second}
+	响应, err := 客户端.Do(请求)
+	if err != nil {
+		return 0, false
+	}
+	defer 响应.Body.Close()
+	if 响应.StatusCode != http.StatusPartialContent {
+		return 0, false
+	}
+	范围 := 响应.Header.Get("Content-Range")
+	if i := strings.LastIndex(范围, "/"); i >= 0 {
+		总 := strings.TrimSpace(范围[i+1:])
+		if 总 != "" && 总 != "*" {
+			var n int64
+			if _, err := fmt.Sscanf(总, "%d", &n); err == nil && n > 0 {
+				return n, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func 拉取分段(地址 string, 文件 *os.File, 起, 止 int64, 报告 func(int64)) error {
+	位置 := 起
+	var 最后 error
+	for 尝试 := 0; 尝试 < 单段重试; 尝试++ {
+		if 位置 > 止 {
+			return nil
+		}
+		if err := 拉取一次(地址, 文件, 位置, 止, func(n int64) {
+			位置 += n
+			报告(n)
+		}); err != nil {
+			最后 = err
+			time.Sleep(time.Duration(400+尝试*600) * time.Millisecond)
+			continue
+		}
+		if 位置 > 止 {
+			return nil
+		}
+	}
+	if 最后 == nil {
+		最后 = fmt.Errorf("分段未完成")
+	}
+	return 最后
+}
+
+func 拉取一次(地址 string, 文件 *os.File, 起, 止 int64, 追加 func(int64)) error {
+	请求, err := http.NewRequest("GET", 地址, nil)
+	if err != nil {
+		return err
+	}
+	请求.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", 起, 止))
+	请求.Header.Set("User-Agent", "40HX-Unlock-Tool")
+	客户端 := &http.Client{Timeout: 10 * time.Minute}
+	响应, err := 客户端.Do(请求)
+	if err != nil {
+		return err
+	}
+	defer 响应.Body.Close()
+	if 响应.StatusCode == http.StatusOK {
+		return fmt.Errorf("服务器忽略了分段请求")
+	}
+	if 响应.StatusCode != http.StatusPartialContent {
+		return fmt.Errorf("服务器返回 %d", 响应.StatusCode)
+	}
+
+	偏移 := 起
+	缓冲 := make([]byte, 128*1024)
+	for 偏移 <= 止 {
+		n, err := 响应.Body.Read(缓冲)
+		if n > 0 {
+			片 := 缓冲[:n]
+			if 偏移+int64(len(片))-1 > 止 {
+				片 = 片[:止-偏移+1]
+			}
+			if _, werr := 文件.WriteAt(片, 偏移); werr != nil {
+				return werr
+			}
+			偏移 += int64(len(片))
+			追加(int64(len(片)))
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if 偏移 <= 止 {
+		return fmt.Errorf("连接提前结束")
+	}
+	return nil
+}
+
+// 单流下载 分段不可用时的兜底路径。
+func 单流下载(地址, 目标 string, 总长 int64, 回调 func(float64)) error {
 	客户端 := &http.Client{Timeout: 30 * time.Minute}
 	响应, err := 客户端.Get(地址)
 	if err != nil {
