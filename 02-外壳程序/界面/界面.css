@@ -204,6 +204,7 @@ h1,h2,h3,p{margin:0;}
 .note.grey{color:var(--ink-2);background:var(--surface-2);}
 
 /* 弹层 */
+[hidden]{display:none!important;}
 .overlay{position:fixed;inset:0;background:rgba(12,13,16,.34);display:none;place-items:center;z-index:50;backdrop-filter:blur(4px);}
 .overlay.open{display:grid;}
 .sheet{width:420px;max-width:90vw;max-height:86vh;overflow-y:auto;background:var(--surface);border:1px solid var(--line);border-radius:16px;box-shadow:var(--shadow);padding:22px;display:flex;flex-direction:column;gap:10px;}
