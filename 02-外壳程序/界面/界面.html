@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>40HX · PCIe Gen3 一键解锁</title>
+<title>40HX · Unlock V{{版本}}</title>
 <link rel="stylesheet" href="界面.css" />
 </head>
 <body>
@@ -12,8 +12,19 @@
   <div class="wrap">
     <div class="panel" id="panel">
       <div class="wm" id="wm" aria-hidden="true"></div>
+      <div class="tb" id="tb">
+        <span class="tb-t">40HX · Unlock V{{版本}}</span>
+        <div class="tb-a">
+          <button class="tb-b" id="upBtn" type="button">检查更新</button>
+          <button class="tb-b tb-i" id="minBtn" type="button" aria-label="最小化" title="最小化">
+            <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.2 6h7.6" /></svg>
+          </button>
+          <button class="tb-b tb-i" id="closeBtn" type="button" aria-label="关闭" title="关闭">
+            <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3.2 3.2l5.6 5.6M8.8 3.2l-5.6 5.6" /></svg>
+          </button>
+        </div>
+      </div>
       <div class="p-head">
-        <span class="p-name">CMP 40HX</span>
         <div class="chips"><span class="chip" id="c1">1</span><span class="chip" id="c2">2</span><span class="chip" id="c3">3</span></div>
         <span class="p-badge" id="badge">检测中</span>
       </div>
@@ -92,7 +103,6 @@
         <button class="btn" id="main"><span id="label">开始解锁</span></button>
         <button class="link" id="unin" hidden>卸载并还原</button>
         <button class="link" id="guideLink" hidden>查看排查指引</button>
-        <button class="link" id="upLink">检查更新</button>
       </div>
     </div>
   </div>
@@ -175,7 +185,7 @@
   </div>
 </div>
 
-<script>window.__令牌 = "{{令牌}}";</script>
+<script>window.__令牌 = "{{令牌}}"; window.__原生 = "{{原生}}" === "1";</script>
 <script src="界面.js"></script>
 </body>
 </html>
