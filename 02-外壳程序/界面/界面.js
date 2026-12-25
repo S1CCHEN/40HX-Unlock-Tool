@@ -391,8 +391,11 @@
 
   /* ---------- 在线更新 ---------- */
   var 更新中 = false;
+  var 已取消 = false;
 
   function 打开更新() {
+    更新中 = false;
+    已取消 = false;
     $("updH").textContent = "检查更新";
     $("updText").textContent = "正在获取最新版本信息…";
     $("updNotes").hidden = true;
@@ -407,24 +410,38 @@
 
   function 渲染更新(u) {
     if (!u || !$("upd").classList.contains("open")) { return; }
+    if (u.busy && !u.avail) {
+      // 检查清单阶段也会置 busy，不能当成下载，否则完成后会永远停在 0%。
+      更新中 = false;
+      $("updH").textContent = "检查更新";
+      $("updText").textContent = "正在获取最新版本信息…";
+      $("updBarWrap").hidden = true;
+      $("upd-ok").hidden = true;
+      $("upd-cancel").textContent = "关闭";
+      return;
+    }
     if (u.busy) {
       更新中 = true;
-      $("updH").textContent = "正在更新";
-      $("updText").textContent = "已下载 " + Math.round(u.progress || 0) + "%，完成后程序会自动重启。";
-      $("updBarWrap").hidden = false;
-      $("updBar").style.width = (u.progress || 0) + "%";
+      $("updH").textContent = "正在下载";
+      $("updText").textContent = 已取消 ? "正在取消…" : (下载文本(u) + "，完成后程序会自动重启。");
+      $("updBarWrap").hidden = 已取消;
+      $("updBar").style.width = Math.max(0, Math.min(100, u.progress || 0)) + "%";
       $("upd-ok").hidden = true;
-      $("upd-cancel").textContent = "请稍候";
+      $("upd-cancel").textContent = 已取消 ? "取消中…" : "取消更新";
       return;
     }
+    已取消 = false;
     $("updBarWrap").hidden = true;
-    if (更新中) { return; }
-    if (u.checked && u.error) {
-      $("updH").textContent = "检查失败";
-      $("updText").textContent = u.error;
+    if (u.error) {
+      更新中 = false;
+      $("updH").textContent = u.error === "已取消更新" ? "已取消"
+        : (u.avail ? "更新失败" : "检查失败");
+      $("updText").textContent = u.error === "已取消更新" ? "更新已取消，可稍后重新检查。" : u.error;
+      $("upd-cancel").textContent = "关闭";
       $("upd-ok").hidden = true;
       return;
     }
+    if (更新中) { return; }
     if (u.checked && !u.avail) {
       $("updH").textContent = "已是最新版本";
       $("updText").textContent = "当前版本 v" + ((当前 && 当前.version) || "") + "，无需更新。";
@@ -433,8 +450,7 @@
     }
     if (u.checked && u.avail) {
       $("updH").textContent = "发现新版本 v" + u.version;
-      var 方式 = u.delta ? "增量补丁" : "完整安装包";
-      $("updText").textContent = 方式 + " · " + 大小文本(u.size) + "。更新后程序会自动重启。";
+      $("updText").textContent = "安装包 " + 大小文本(u.size) + "，更新后程序会自动重启。";
       if (u.notes) {
         $("updNotes").hidden = false;
         $("updNotes").textContent = u.notes;
@@ -447,6 +463,23 @@
     if (!字节) { return "未知大小"; }
     if (字节 < 1024 * 1024) { return (字节 / 1024).toFixed(0) + " KB"; }
     return (字节 / 1024 / 1024).toFixed(1) + " MB";
+  }
+
+  function 速率文本(字节) {
+    if (!字节 || 字节 <= 0) { return ""; }
+    if (字节 >= 1024 * 1024) { return (字节 / 1024 / 1024).toFixed(1) + " MB/s"; }
+    return Math.max(1, Math.round(字节 / 1024)) + " KB/s";
+  }
+
+  function 下载文本(u) {
+    var 总 = u.total || 0;
+    var 已 = u.got || 0;
+    var 速度 = 速率文本(u.rate);
+    if (!总) { return "正在连接更新服务器"; }
+    var 文本 = "已下载 " + (已 > 0 ? 大小文本(已) : "0 KB") + " / " + 大小文本(总) +
+      "（" + Math.floor((u.progress || 0) * 10) / 10 + "%）";
+    if (速度) { 文本 += " · " + 速度; }
+    return 文本;
   }
 
   /* ---------- 标题栏 ---------- */
@@ -470,7 +503,13 @@
   })();
 
   $("upd-cancel").addEventListener("click", function () {
-    if (更新中) { return; }
+    if (更新中) {
+      已取消 = true;
+      $("updText").textContent = "正在取消…";
+      $("upd-cancel").textContent = "取消中…";
+      请求("/api/update", "POST", { action: "cancel" }).catch(function () {});
+      return;
+    }
     $("upd").classList.remove("open");
   });
   $("upd-ok").addEventListener("click", function () {
