@@ -449,7 +449,26 @@
     return (字节 / 1024 / 1024).toFixed(1) + " MB";
   }
 
-  $("upLink").addEventListener("click", 打开更新);
+  /* ---------- 标题栏 ---------- */
+  (function 绑定标题栏() {
+    var 条 = $("tb");
+    if (!条) { return; }
+    if (!window.__原生) { 条.hidden = true; return; }
+    $("upBtn").addEventListener("click", 打开更新);
+    $("minBtn").addEventListener("click", function () {
+      请求("/api/minimize", "POST", {}).catch(function () {});
+    });
+    $("closeBtn").addEventListener("click", function () {
+      请求("/api/close", "POST", {}).catch(function () {});
+    });
+    条.addEventListener("mousedown", function (e) {
+      if (e.button !== 0) { return; }
+      if (e.target && e.target.closest && e.target.closest("button")) { return; }
+      请求("/api/drag", "POST", {}).catch(function () {});
+    });
+    条.addEventListener("dblclick", function (e) { e.preventDefault(); });
+  })();
+
   $("upd-cancel").addEventListener("click", function () {
     if (更新中) { return; }
     $("upd").classList.remove("open");
