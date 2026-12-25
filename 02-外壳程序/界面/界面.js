@@ -1,0 +1,544 @@
+/* 40HX PCIe Gen3 一键解锁 · 界面交互 */
+(function () {
+  "use strict";
+  var $ = function (id) { return document.getElementById(id); };
+  var 令牌 = window.__令牌 || "";
+  var 展开 = false;
+  var 上次签名 = "";
+  var 上次阶段 = "";
+
+  function 请求(路径, 方法, 载荷) {
+    var 选项 = {
+      method: 方法 || "GET",
+      headers: { "X-Token": 令牌 },
+      cache: "no-store"
+    };
+    if (载荷 !== undefined) {
+      选项.headers["Content-Type"] = "application/json";
+      选项.body = JSON.stringify(载荷);
+    }
+    return fetch(路径, 选项).then(function (r) { return r.json(); });
+  }
+  function 动作(名) {
+    return 请求("/api/" + 名, "POST").catch(function () {});
+  }
+  function 转义(t) {
+    return String(t == null ? "" : t).replace(/[&<>"]/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c];
+    });
+  }
+
+  function 主键(文字, 禁用, 进度) {
+    $("label").textContent = 文字;
+    var b = $("main");
+    b.classList.toggle("is-progress", !!进度);
+    if (禁用) { b.setAttribute("disabled", ""); } else { b.removeAttribute("disabled"); }
+  }
+  function 芯片(状态) {
+    ["c1", "c2", "c3"].forEach(function (id, i) {
+      $(id).className = "chip" + (状态[i] ? " " + 状态[i] : "");
+    });
+  }
+
+  /* ---------- 检测项渲染 ---------- */
+  function 签名(s) {
+    var 项 = (s.items || []).map(function (x) { return [x.id, x.s, x.v, x.why].join("|"); }).join("~");
+    return 项 + "|" + (展开 ? "1" : "0");
+  }
+
+  function 行(x) {
+    var d = document.createElement("div");
+    d.className = "row " + x.s;
+    var 点 = document.createElement("span"); 点.className = "dot";
+    var 名 = document.createElement("span"); 名.textContent = x.name;
+    var 值 = document.createElement("span"); 值.className = "v"; 值.textContent = x.v;
+    d.appendChild(点); d.appendChild(名); d.appendChild(值);
+    return d;
+  }
+
+  function 渲染项(s) {
+    var 签 = 签名(s);
+    if (签 === 上次签名) { return; }
+    上次签名 = 签;
+
+    var req = $("reqList"), ext = $("extra");
+    req.innerHTML = ""; ext.innerHTML = "";
+    ext.hidden = !展开;
+    var 全部 = s.items || [];
+
+    全部.forEach(function (x) {
+      var 目标 = x.g === "req" ? req : ext;
+      目标.appendChild(行(x));
+      if ((x.s === "block" || x.s === "warn") && (x.g === "req" || 展开)) {
+        var f = document.createElement("div");
+        f.className = "fix";
+        var b = document.createElement("b");
+        if (x.s === "warn") { b.className = "soft"; }
+        b.textContent = x.s === "block" ? "阻断" : "可继续";
+        f.appendChild(b);
+        f.appendChild(document.createTextNode(" · " + (x.why || "")));
+        目标.appendChild(f);
+      }
+    });
+
+    var 折叠数 = 全部.filter(function (x) { return x.g === "extra"; }).length;
+    var 折叠警告 = 全部.filter(function (x) {
+      return x.g === "extra" && (x.s === "warn" || x.s === "block");
+    }).length;
+
+    var 更多 = $("more");
+    更多.textContent = 展开 ? "收起" : "展开 " + 折叠数 + " 项";
+    if (!展开 && 折叠警告 > 0) {
+      var 点 = document.createElement("span");
+      点.className = "fold-dot";
+      更多.appendChild(点);
+    }
+  }
+
+  /* ---------- 指标 ---------- */
+  function 计数(el, 目标, 小数) {
+    if (!目标) { el.textContent = "—"; return; }
+    var 起 = null;
+    function 帧(ts) {
+      if (起 === null) { 起 = ts; }
+      var p = Math.min(1, (ts - 起) / 900);
+      el.textContent = (目标 * (1 - Math.pow(1 - p, 3))).toFixed(小数);
+      if (p < 1) { requestAnimationFrame(帧); }
+    }
+    requestAnimationFrame(帧);
+  }
+
+  function 代数文本(g) {
+    if (!g) { return "—"; }
+    return g === 1 ? "PCIe 1.1" : "PCIe " + g + ".0";
+  }
+
+  function 短代数(g) {
+    if (!g) { return "—"; }
+    return g === 1 ? "1.1" : g + ".0";
+  }
+
+  function 代数速率(g) {
+    return g > 0 ? 2.5 * Math.pow(2, g - 1) : 0;
+  }
+
+  function 渲染完成页(s, 动画) {
+    var m = s.metrics || {};
+    var 上限 = s.maxGen || 0;
+    var 宽度 = m.width || 0;
+    var 当前 = m.gen || 0;
+    var 上限速率 = 代数速率(上限);
+    var 当前速率 = 代数速率(当前);
+    var 未达标 = 上限 > 0 && 当前 > 0 && 当前 < 上限;
+
+    $("sucH").textContent = 上限 >= 2 ? 代数文本(上限) + " x" + 宽度 + " 已解锁" : "解锁完成";
+    $("sucP").textContent = 上限 > 0
+      ? "链路能力上限已提升至 " + 代数文本(上限) + " x" + 宽度 + "（" + 上限速率.toFixed(1) +
+        " GT/s），并由固件在开机阶段自动保持。"
+      : "算力与 RT 已解锁，链路能力上限保持出厂值。";
+
+    $("gpuMax").textContent = 上限 > 0 ? 短代数(上限) + " x" + 宽度 : "—";
+    $("gpuNow").textContent = 当前 > 0 ? 短代数(当前) + " x" + 宽度 : "—";
+    $("gpuNow").className = 未达标 ? "bad" : "";
+    if (未达标) {
+      $("gpuTag").textContent = "未达上限";
+      $("gpuTag").className = "sc-tag warn";
+    } else {
+      $("gpuTag").textContent = "能力已解锁";
+      $("gpuTag").className = "sc-tag";
+    }
+
+    var 算力 = !!s.computeOk;
+    $("cpuTag").textContent = 算力 ? "已解锁" : "未确认";
+    $("cpuTag").className = "sc-tag" + (算力 ? "" : " warn");
+    $("cpuStatus").textContent = 算力 ? "已解锁" : "未确认";
+    $("cpuRt").textContent = m.rt ? m.rt + " 个" : "—";
+
+    var 视频 = s.video || "";
+    var 已识别 = 视频.indexOf("已识别显示器") >= 0;
+    var 已启用 = 视频.indexOf("接口已解锁") >= 0;
+    var 无输出 = 视频.indexOf("无可用输出") >= 0 || 视频.indexOf("未生效") >= 0;
+    var 正常 = 已识别 || 已启用;
+    $("vidTag").textContent = 正常 ? "已解锁" : (无输出 ? "未检测到输出" : "待补全");
+    $("vidTag").className = "sc-tag" + (正常 ? "" : " warn");
+    $("vidOut").textContent = 已识别 ? "已点亮" : (已启用 ? "已启用" : "无输出");
+    $("vidRes").textContent = s.videoW > 0
+      ? s.videoW + "×" + s.videoH + (s.videoHz > 0 ? " · " + s.videoHz + "Hz" : "")
+      : "—";
+
+    // 三卡并排后不再逐卡写说明，只保留一条需要用户知道的提示。
+    var 提醒 = $("sucWarn");
+    if (未达标) {
+      提醒.hidden = false;
+      提醒.textContent = "当前链路未达到 " + 代数文本(上限) +
+        " 上限，属链路训练结果差异，冷启动后可重试；空闲时降至 1.1 属正常降速。";
+    } else if (无输出) {
+      提醒.hidden = false;
+      提醒.textContent = "未检测到显示输出，可从核显启动后在系统中确认接口状态。";
+    } else {
+      提醒.hidden = true;
+      提醒.textContent = "";
+    }
+
+    if (动画) {
+      计数($("m1"), m.tops || 0, 1);
+      计数($("m2"), m.tflops || 0, 1);
+      计数($("m3"), m.rt || 0, 0);
+      计数($("m4"), 宽度, 0);
+      计数($("m5"), 上限速率, 1);
+    } else {
+      $("m1").textContent = m.tops ? m.tops.toFixed(1) : "—";
+      $("m2").textContent = m.tflops ? m.tflops.toFixed(1) : "—";
+      $("m3").textContent = m.rt ? String(m.rt) : "—";
+      $("m4").textContent = 宽度 ? String(宽度) : "—";
+      $("m5").textContent = 上限速率 ? 上限速率.toFixed(1) : "—";
+    }
+  }
+
+  /* ---------- 提示条 ---------- */
+  function 提示(s) {
+    var n = $("note");
+    n.className = "note";
+    if (s.phase === "failed") {
+      n.className = "note show red";
+      n.innerHTML = "第 " + s.attempts + " 次未生效：" + 转义(s.reason) +
+        "<br>再冷启动一次多数情况下即可生效。";
+    } else if (s.phase === "exhausted") {
+      n.className = "note show red";
+      n.innerHTML = "已连续 " + s.maxAttempts + " 次未生效，最后一次原因：" + 转义(s.reason) +
+        "<br>自动重试已停止，请按排查指引处理后重新检测。";
+    } else if (s.block > 0) {
+      n.className = "note show red";
+      n.textContent = "存在硬性阻断项，处理方式见红色行下方说明，处理后点「重新检测」。";
+    } else if (s.warn > 0) {
+      n.className = "note show amber";
+      n.textContent = "有 " + s.warn + " 项未满足，仍可继续，但可能失败。";
+    } else if (s.hint) {
+      n.className = "note show grey";
+      n.textContent = s.hint;
+    }
+  }
+
+  /* ---------- 圆形进度环 ---------- */
+  var 环周长 = 279.6;
+  function 设环(百分比, 失败) {
+    var 弧 = $("rpArc");
+    if (!弧) { return; }
+    var p = Math.max(0, Math.min(100, 百分比 || 0));
+    弧.style.strokeDashoffset = String(环周长 * (1 - p / 100));
+    $("rpNum").textContent = Math.round(p) + "%";
+    $("ringp").classList.toggle("is-bad", !!失败);
+  }
+
+  /* ---------- 主渲染 ---------- */
+  function 绘制(s) {
+    if (!s) { return; }
+    var 失败 = s.phase === "failed" || s.phase === "exhausted";
+    设环(失败 ? 100 : (s.progress || 0), 失败);
+
+    ["p1", "p2", "p3"].forEach(function (id) { $(id).classList.add("is-hidden"); });
+    $("unin").hidden = !(s.phase === "unlocked" || s.phase === "uninstalling");
+    $("guideLink").hidden = !(s.phase === "failed" || s.phase === "exhausted");
+
+    var 徽章 = $("badge");
+    徽章.className = "p-badge";
+
+    if (s.phase !== "unlocked" && $("panel").classList.contains("go")) {
+      $("panel").classList.remove("go");
+    }
+
+    switch (s.phase) {
+      case "locked":
+        $("p1").classList.remove("is-hidden");
+        芯片(["on", "", ""]);
+        渲染项(s);
+        if (s.block > 0) {
+          徽章.textContent = "环境不通过"; 徽章.classList.add("bad");
+          主键("重新检测");
+          $("desc").textContent = "存在硬性阻断项，处理后点「重新检测」。";
+        } else if (s.warn > 0) {
+          徽章.textContent = "可尝试"; 徽章.classList.add("warn");
+          主键("开始解锁");
+          $("desc").textContent = "以下为固件条件，其中 " + s.warn + " 项未满足，可强行继续；一次完成 Gen3、算力与视频接口解锁。";
+        } else {
+          徽章.textContent = "环境合规"; 徽章.classList.add("ok");
+          主键("开始解锁");
+          $("desc").textContent = "以下为固件条件，全部满足即可开始；一次完成 Gen3、算力与视频接口解锁。";
+        }
+        提示(s);
+        break;
+
+      case "installing":
+        $("p2").classList.remove("is-hidden");
+        芯片(["done", "on", ""]);
+        徽章.textContent = "正在解锁";
+        $("t2").textContent = "正在写入解锁组件";
+        $("d2").textContent = s.step || "正在写入";
+        $("rpTxt").textContent = "正在写入";
+        $("hint").textContent = "请勿关闭程序或断电，全过程约半分钟。";
+        主键("正在写入…", true);
+        break;
+
+      case "reboot":
+        $("p2").classList.remove("is-hidden");
+        芯片(["done", "on", ""]);
+        徽章.textContent = "待冷启动"; 徽章.classList.add("warn");
+        $("t2").textContent = "写入完成，请关机后冷启动";
+        $("d2").textContent = "全部组件已就绪，关机后按电源键开机，链路与显示输出自动生效。";
+        $("rpTxt").textContent = "写入完成";
+        $("hint").textContent = "关机后按电源键开机才生效；若显示器无信号，可用核显启动后点「卸载并还原」。";
+        主键("立即关机");
+        break;
+
+      case "rebooting":
+        $("p2").classList.remove("is-hidden");
+        芯片(["done", "on", ""]);
+        徽章.textContent = "关机中"; 徽章.classList.add("warn");
+        $("t2").textContent = "正在关机";
+        $("d2").textContent = "正在保存配置并关机，请稍候。";
+        $("rpTxt").textContent = "正在关机";
+        $("hint").textContent = "关机后按机箱电源键开机，开机进入桌面后本程序会自动复查。";
+        主键("关机中…", true);
+        break;
+
+      case "verifying":
+        $("p2").classList.remove("is-hidden");
+        芯片(["done", "on", ""]);
+        徽章.textContent = "正在复查";
+        $("t2").textContent = "正在复查解锁结果";
+        $("d2").textContent = s.step || "正在验证";
+        $("rpTxt").textContent = "正在复查";
+        $("hint").textContent = "自动验证中，约需 1 分钟，无需操作。";
+        主键("正在复查…", true);
+        break;
+
+      case "unlocked":
+        $("p3").classList.remove("is-hidden");
+        芯片(["done", "done", "done"]);
+        徽章.textContent = "已解锁"; 徽章.classList.add("ok");
+        主键("完成");
+        if (上次阶段 !== "unlocked") {
+          $("panel").classList.add("go");
+          渲染完成页(s, true);
+        } else {
+          渲染完成页(s, false);
+        }
+        break;
+
+      case "failed":
+        $("p2").classList.remove("is-hidden");
+        芯片(["done", "on", ""]);
+        徽章.textContent = "第 " + s.attempts + " 次未生效"; 徽章.classList.add("bad");
+        $("t2").textContent = "本次开机未生效";
+        $("d2").textContent = s.reason || "写入已完成，但开机复查未通过。";
+        $("rpTxt").textContent = "未生效";
+        $("hint").textContent = "可以直接再试一次；连续未生效时请按排查指引逐项确认。";
+        主键("再试一次（第 " + (s.attempts + 1) + " 次）");
+        break;
+
+      case "exhausted":
+        $("p2").classList.remove("is-hidden");
+        芯片(["done", "on", ""]);
+        徽章.textContent = "重试已停止"; 徽章.classList.add("bad");
+        $("t2").textContent = "自动重试已停止";
+        $("d2").textContent = s.reason || "连续多次开机复查均未通过。";
+        $("rpTxt").textContent = "未生效";
+        $("hint").textContent = "请按排查指引处理后，点下方按钮重新检测。";
+        主键("重新检测");
+        break;
+
+      case "uninstalling":
+        $("p1").classList.remove("is-hidden");
+        芯片(["on", "", ""]);
+        渲染项(s);
+        徽章.textContent = "正在还原";
+        提示(s);
+        $("desc").textContent = "正在移除解锁组件并恢复固件默认启动项。";
+        主键("正在还原…", true, true);
+        break;
+
+      default:
+        期初();
+    }
+
+    上次阶段 = s.phase;
+    当前 = s;
+    同步锁频(s);
+    渲染更新(s.update);
+  }
+
+  /* ---------- 核心频率下限确认 ---------- */
+  function 同步锁频(s) {
+    var 框 = $("lock");
+    if (!框) { return; }
+    var 打开 = 框.classList.contains("open");
+    if (s.askLock) {
+      var 错 = $("lockErr");
+      if (s.lockMsg) { 错.textContent = s.lockMsg; 错.hidden = false; }
+      else { 错.hidden = true; 错.textContent = ""; }
+      if (!打开) { 框.classList.add("open"); }
+    } else if (打开) {
+      框.classList.remove("open");
+    }
+  }
+
+  function 答复锁频(应用) {
+    $("lock").classList.remove("open");
+    请求("/api/lockfreq", "POST", { apply: !!应用 }).catch(function () {});
+  }
+
+  var 当前 = null;
+
+  /* ---------- 在线更新 ---------- */
+  var 更新中 = false;
+
+  function 打开更新() {
+    $("updH").textContent = "检查更新";
+    $("updText").textContent = "正在获取最新版本信息…";
+    $("updNotes").hidden = true;
+    $("updBarWrap").hidden = true;
+    $("upd-ok").hidden = true;
+    $("upd-cancel").textContent = "关闭";
+    $("upd").classList.add("open");
+    请求("/api/update", "POST", { action: "check" }).catch(function () {
+      $("updText").textContent = "无法连接更新服务器，请稍后重试。";
+    });
+  }
+
+  function 渲染更新(u) {
+    if (!u || !$("upd").classList.contains("open")) { return; }
+    if (u.busy) {
+      更新中 = true;
+      $("updH").textContent = "正在更新";
+      $("updText").textContent = "已下载 " + Math.round(u.progress || 0) + "%，完成后程序会自动重启。";
+      $("updBarWrap").hidden = false;
+      $("updBar").style.width = (u.progress || 0) + "%";
+      $("upd-ok").hidden = true;
+      $("upd-cancel").textContent = "请稍候";
+      return;
+    }
+    $("updBarWrap").hidden = true;
+    if (更新中) { return; }
+    if (u.checked && u.error) {
+      $("updH").textContent = "检查失败";
+      $("updText").textContent = u.error;
+      $("upd-ok").hidden = true;
+      return;
+    }
+    if (u.checked && !u.avail) {
+      $("updH").textContent = "已是最新版本";
+      $("updText").textContent = "当前版本 v" + ((当前 && 当前.version) || "") + "，无需更新。";
+      $("upd-ok").hidden = true;
+      return;
+    }
+    if (u.checked && u.avail) {
+      $("updH").textContent = "发现新版本 v" + u.version;
+      var 方式 = u.delta ? "增量补丁" : "完整安装包";
+      $("updText").textContent = 方式 + " · " + 大小文本(u.size) + "。更新后程序会自动重启。";
+      if (u.notes) {
+        $("updNotes").hidden = false;
+        $("updNotes").textContent = u.notes;
+      }
+      $("upd-ok").hidden = false;
+    }
+  }
+
+  function 大小文本(字节) {
+    if (!字节) { return "未知大小"; }
+    if (字节 < 1024 * 1024) { return (字节 / 1024).toFixed(0) + " KB"; }
+    return (字节 / 1024 / 1024).toFixed(1) + " MB";
+  }
+
+  $("upLink").addEventListener("click", 打开更新);
+  $("upd-cancel").addEventListener("click", function () {
+    if (更新中) { return; }
+    $("upd").classList.remove("open");
+  });
+  $("upd-ok").addEventListener("click", function () {
+    $("upd-ok").hidden = true;
+    请求("/api/update", "POST", { action: "apply" }).catch(function () {});
+  });
+
+  function 期初() {
+    $("p1").classList.remove("is-hidden");
+    主键("开始解锁");
+  }
+
+  /* ---------- 交互 ---------- */
+  $("main").addEventListener("click", function () {
+    var s = 当前;
+    if (!s) { return; }
+    if (s.phase === "locked") {
+      if (s.block > 0) { 动作("rescan"); return; }
+      if (s.warn > 0) { 打开风险(); return; }
+      动作("unlock");
+      return;
+    }
+    if (s.phase === "reboot") { 动作("shutdown"); return; }
+    if (s.phase === "failed") { 动作("retry"); return; }
+    if (s.phase === "exhausted") { 动作("reset"); return; }
+    if (s.phase === "unlocked") {
+      动作("quit");
+      setTimeout(function () { window.close(); }, 200);
+    }
+  });
+
+  function 打开风险() {
+    var 列表 = (当前.items || []).filter(function (x) { return x.s === "warn"; });
+    $("riskH").textContent = "有 " + 列表.length + " 项条件未满足";
+    $("riskText").textContent = "以下项目不阻止写入，但可能导致解锁失败，或开机后固件中止。";
+    $("riskList").innerHTML = 列表.map(function (x) {
+      return "<li>" + 转义(x.name) + " · " + 转义(x.v) + "　" + 转义(x.why) + "</li>";
+    }).join("");
+    $("risk").classList.add("open");
+  }
+
+  $("risk-cancel").addEventListener("click", function () { $("risk").classList.remove("open"); });
+  $("risk-ok").addEventListener("click", function () {
+    $("risk").classList.remove("open");
+    动作("unlock");
+  });
+
+  $("guideLink").addEventListener("click", function () { $("guide").classList.add("open"); });
+  $("guide-close").addEventListener("click", function () { $("guide").classList.remove("open"); });
+
+  $("lock-ok").addEventListener("click", function () { 答复锁频(true); });
+  $("lock-skip").addEventListener("click", function () { 答复锁频(false); });
+
+  $("unin").addEventListener("click", function () { $("overlay").classList.add("open"); });
+  $("sheet-cancel").addEventListener("click", function () { $("overlay").classList.remove("open"); });
+  $("sheet-ok").addEventListener("click", function () {
+    $("overlay").classList.remove("open");
+    动作("uninstall");
+  });
+
+  $("more").addEventListener("click", function () {
+    展开 = !展开;
+    上次签名 = "";
+    if (当前) { 渲染项(当前); }
+  });
+
+  /* ---------- 背景水印 ---------- */
+  (function 铺水印() {
+    var 框 = $("wm");
+    if (!框) { return; }
+    var 内 = document.createElement("div");
+    内.className = "wm-in";
+    for (var i = 0; i < 45; i++) {
+      var s = document.createElement("span");
+      s.textContent = "整合加壳 by @暴走的小鱿鱼";
+      内.appendChild(s);
+    }
+    框.appendChild(内);
+  })();
+
+  /* ---------- 轮询（同时作为心跳），执行中加快刷新 ---------- */
+  function 轮询() {
+    请求("/api/snapshot").then(function (r) {
+      var 忙 = false;
+      if (r && r.ok) { 绘制(r.snapshot); 忙 = !!(r.snapshot && r.snapshot.busy); }
+      setTimeout(轮询, 忙 ? 180 : 900);
+    }).catch(function () { setTimeout(轮询, 1200); });
+  }
+  轮询();
+})();

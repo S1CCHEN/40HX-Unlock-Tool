@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="auto">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>40HX · PCIe Gen3 一键解锁</title>
+<link rel="stylesheet" href="界面.css" />
+</head>
+<body>
+
+<main class="stage">
+  <div class="wrap">
+    <div class="panel" id="panel">
+      <div class="wm" id="wm" aria-hidden="true"></div>
+      <div class="p-head">
+        <span class="p-name">CMP 40HX</span>
+        <div class="chips"><span class="chip" id="c1">1</span><span class="chip" id="c2">2</span><span class="chip" id="c3">3</span></div>
+        <span class="p-badge" id="badge">检测中</span>
+      </div>
+
+      <div class="p-body">
+        <div class="pane" id="p1">
+          <div class="pane-inner">
+            <div class="p-sec">
+              <div>
+                <h2 class="p-title">环境检测</h2>
+                <p class="p-desc" id="desc">正在读取硬件与固件信息…</p>
+              </div>
+              <button class="more" id="more">展开</button>
+            </div>
+            <div class="list" id="reqList"></div>
+            <div class="list extra" id="extra" hidden></div>
+            <div class="note" id="note"></div>
+          </div>
+        </div>
+
+        <div class="pane is-hidden" id="p2">
+          <div class="pane-inner">
+            <h2 class="p-title" id="t2">正在写入解锁组件</h2>
+            <p class="p-desc" id="d2">部署解锁程序、注册启动项并配置开机切速。</p>
+            <div class="ringp" id="ringp">
+              <svg viewBox="0 0 100 100" aria-hidden="true">
+                <circle class="rp-bg" cx="50" cy="50" r="44.5" />
+                <circle class="rp-fg" id="rpArc" cx="50" cy="50" r="44.5" />
+              </svg>
+              <span class="rp-num" id="rpNum">0%</span>
+            </div>
+            <p class="rp-txt" id="rpTxt">正在写入</p>
+            <p class="hint" id="hint">请勿关闭程序或断电。</p>
+          </div>
+        </div>
+
+        <div class="pane is-hidden" id="p3">
+          <div class="pane-inner">
+            <div class="suc">
+              <div class="ring">
+                <svg class="ck" viewBox="0 0 26 26"><path d="M5.5 13.4 L10.2 18.4 L20.8 7.6" /></svg>
+              </div>
+              <h2 class="suc-h" id="sucH">PCIe Gen3 已解锁</h2>
+              <p class="suc-p" id="sucP">链路能力上限已提升，并由固件在开机阶段自动保持。</p>
+            </div>
+            <div class="suc-cards">
+              <div class="sc">
+                <div class="sc-h"><b>PCIe 链路</b><span class="sc-tag" id="gpuTag">能力已解锁</span></div>
+                <div class="kv"><span>能力上限</span><b id="gpuMax">—</b></div>
+                <div class="kv"><span>当前链路</span><b id="gpuNow">—</b></div>
+              </div>
+              <div class="sc">
+                <div class="sc-h"><b>算力解锁</b><span class="sc-tag" id="cpuTag">已解锁</span></div>
+                <div class="kv"><span>解锁状态</span><b id="cpuStatus">—</b></div>
+                <div class="kv"><span>光追单元</span><b id="cpuRt">—</b></div>
+              </div>
+              <div class="sc">
+                <div class="sc-h"><b>视频接口</b><span class="sc-tag" id="vidTag">已解锁</span></div>
+                <div class="kv"><span>输出状态</span><b id="vidOut">—</b></div>
+                <div class="kv"><span>分辨率</span><b id="vidRes">—</b></div>
+              </div>
+            </div>
+            <p class="suc-warn" id="sucWarn" hidden></p>
+            <div class="suc-stats">
+              <div><b id="m1">—</b><span>INT8 TOPS</span></div>
+              <div><b id="m2">—</b><span>FP16 TFLOPS</span></div>
+              <div><b id="m3">—</b><span>光追核心</span></div>
+              <div><b id="m4">—</b><span>链路宽度</span></div>
+              <div><b id="m5">—</b><span>GT/S 能力上限</span></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="p-foot">
+        <button class="btn" id="main"><span id="label">开始解锁</span></button>
+        <button class="link" id="unin" hidden>卸载并还原</button>
+        <button class="link" id="guideLink" hidden>查看排查指引</button>
+        <button class="link" id="upLink">检查更新</button>
+      </div>
+    </div>
+  </div>
+</main>
+
+<div class="overlay" id="risk">
+  <div class="sheet">
+    <h3 id="riskH">有项目未满足</h3>
+    <p id="riskText">以下项目不阻止写入，但可能导致解锁失败，或开机后固件中止。</p>
+    <ul id="riskList"></ul>
+    <p>可以仍然继续，失败后程序会回到检测页并给出原因；显卡固件不会损坏。</p>
+    <div class="sheet-foot">
+      <button class="btn ghost" id="risk-cancel">取消</button>
+      <button class="btn" id="risk-ok">仍然继续</button>
+    </div>
+  </div>
+</div>
+
+<div class="overlay" id="lock">
+  <div class="sheet">
+    <h3>建议设置核心频率下限</h3>
+    <p>视频接口解锁后，显卡低功耗档位会在 P3 与 P8 之间反复切换，部分配置下会出现画面闪烁或顿挫。设置核心频率下限可将核心频率稳定在高频档位，消除该现象。</p>
+    <p>该设置仅作用于当前系统，点击「卸载并还原」时会自动恢复驱动默认频率策略。</p>
+    <p class="lock-err" id="lockErr" hidden></p>
+    <div class="sheet-foot">
+      <button class="btn ghost" id="lock-skip">暂不设置</button>
+      <button class="btn" id="lock-ok">立即设置</button>
+    </div>
+  </div>
+</div>
+
+<div class="overlay" id="upd">
+  <div class="sheet">
+    <h3 id="updH">检查更新</h3>
+    <p id="updText">正在获取最新版本信息…</p>
+    <div class="upd-bar" id="updBarWrap" hidden><i id="updBar"></i></div>
+    <p class="upd-notes" id="updNotes" hidden></p>
+    <div class="sheet-foot">
+      <button class="btn ghost" id="upd-cancel">关闭</button>
+      <button class="btn" id="upd-ok" hidden>立即更新</button>
+    </div>
+  </div>
+</div>
+
+<div class="overlay" id="guide">
+  <div class="sheet">
+    <h3>排查指引</h3>
+    <p>按以下顺序逐项确认，多数失败来自前三项。</p>
+    <ul>
+      <li>BIOS 启动顺序：把「40HX Unlock」调到第一位；部分主板改完后会自动改回，需在 BIOS 里关闭「恢复默认启动顺序」</li>
+      <li>BIOS：Above 4G 开启 · CSM 关闭 · 安全启动关闭 · VT-d / IOMMU 关闭 · Fast Boot 关闭</li>
+      <li>关闭快速启动：管理员执行 powercfg /h off，之后每次使用关机而非重启</li>
+      <li>关机后等待 10–15 秒再开机，条件允许拔掉电源线，确保显卡彻底断电</li>
+      <li>显卡插在 CPU 直连 x16 插槽，不要经过 M.2 或芯片组转接</li>
+      <li>连续失败两次时，程序会自动用「禁用显卡 → 关机 → 开机后恢复」策略重试</li>
+      <li>全程不要用睡眠、休眠、注销过渡；唤醒不算冷启动</li>
+    </ul>
+    <p><b>关于视频输出</b>：仅对物理带 DVI / DP 接口的 40HX 生效，无视频接口的卡不会出现画面。首次解锁成功后，程序会把该输出收敛到同分辨率下不超过 60Hz 的档位以保证稳定；之后你在系统里自行调整的分辨率与刷新率会被保留，程序不再回改。部分高刷新档位在个别卡上存在画面顿挫或黑屏，属已知限制。解锁成功后程序会提示设置核心频率下限，用于消除低功耗档位切换造成的闪烁与顿挫。</p>
+    <p><b>若开机后黑屏或无法开机</b></p>
+    <ul>
+      <li>显示器接核显或亮机卡进入系统，在设备管理器禁用 40HX，或运行本程序点「卸载并还原」</li>
+      <li>固件停在开机阶段时，进 BIOS（Del / F2）把「Windows Boot Manager」调回第一启动项</li>
+      <li>仍进不去 BIOS 时，拔掉 40HX 用核显启动，再运行本程序点「卸载并还原」</li>
+      <li>本工具不刷写显卡固件，删除注册表覆盖值后即回到出厂状态</li>
+    </ul>
+    <div class="sheet-foot">
+      <button class="btn" id="guide-close">知道了</button>
+    </div>
+  </div>
+</div>
+
+<div class="overlay" id="overlay">
+  <div class="sheet">
+    <h3>卸载并还原</h3>
+    <p>将删除固件启动项、解锁组件、开机切速任务与相关配置，并把固件默认启动项恢复为安装前的状态。此操作不修改显卡固件，随时可以重新解锁。</p>
+    <div class="sheet-foot">
+      <button class="btn ghost" id="sheet-cancel">取消</button>
+      <button class="btn" id="sheet-ok">卸载并还原</button>
+    </div>
+  </div>
+</div>
+
+<script>window.__令牌 = "{{令牌}}";</script>
+<script src="界面.js"></script>
+</body>
+</html>

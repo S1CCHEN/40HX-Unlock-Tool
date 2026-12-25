@@ -1,0 +1,9 @@
+此目录存放随程序一起打包的上游组件（编译时内嵌进单文件 EXE，运行后释放到
+%ProgramData%\40HXUnlockTool\组件\）：
+
+  40HXInstaller.exe    安装 / 卸载 / 切速 / 状态查询
+  40HXCheck.exe        解锁结果验证（-json 结构化输出）
+  40HXUninstaller.exe  组件级卸载
+
+这些文件由上游源码 Cyridd/cmpunlocker 编译得到，本工具不修改其逻辑。
+若编译时本目录只有本说明文件，程序仍可构建，但运行会提示缺少组件。
