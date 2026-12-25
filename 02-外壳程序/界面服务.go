@@ -59,6 +59,9 @@ func (s *界面服务) 启动() error {
 	多路.HandleFunc("/api/reset", s.包装(s.重置, "POST"))
 	多路.HandleFunc("/api/ping", s.包装(s.心跳, "POST"))
 	多路.HandleFunc("/api/quit", s.包装(s.退出, "POST"))
+	多路.HandleFunc("/api/minimize", s.包装(s.最小化, "POST"))
+	多路.HandleFunc("/api/drag", s.包装(s.拖动, "POST"))
+	多路.HandleFunc("/api/close", s.包装(s.关闭界面, "POST"))
 
 	s.服务器 = &http.Server{Handler: 多路, ReadHeaderTimeout: 10 * time.Second}
 	go func() { _ = s.服务器.Serve(监听) }()
@@ -94,6 +97,7 @@ func (s *界面服务) 看门狗() {
 			上次 := s.上次心跳
 			s.mu.Unlock()
 			if time.Since(上次) > 20*time.Second {
+				关闭窗口()
 				s.关闭()
 				return
 			}
@@ -130,6 +134,12 @@ func (s *界面服务) 首页(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	页面 := strings.ReplaceAll(string(数据), "{{令牌}}", s.令牌)
+	页面 = strings.ReplaceAll(页面, "{{版本}}", 版本号)
+	原生 := "0"
+	if 原生窗口模式 {
+		原生 = "1"
+	}
+	页面 = strings.ReplaceAll(页面, "{{原生}}", 原生)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	_, _ = w.Write([]byte(页面))
@@ -255,6 +265,36 @@ func (s *界面服务) 退出(w http.ResponseWriter, _ *http.Request) {
 	回应(w, map[string]any{"ok": true})
 	go func() {
 		time.Sleep(200 * time.Millisecond)
+		关闭窗口()
 		s.关闭()
+	}()
+}
+
+func (s *界面服务) 最小化(w http.ResponseWriter, _ *http.Request) {
+	回应(w, map[string]any{"ok": true})
+	go func() {
+		time.Sleep(60 * time.Millisecond)
+		最小化窗口()
+	}()
+}
+
+func (s *界面服务) 拖动(w http.ResponseWriter, _ *http.Request) {
+	回应(w, map[string]any{"ok": true})
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		拖动窗口()
+	}()
+}
+
+// 关闭界面 标题栏关闭按钮：原生窗口直接销毁，浏览器模式则结束本地服务。
+func (s *界面服务) 关闭界面(w http.ResponseWriter, _ *http.Request) {
+	回应(w, map[string]any{"ok": true})
+	go func() {
+		time.Sleep(120 * time.Millisecond)
+		if 窗口句柄 == 0 {
+			s.关闭()
+			return
+		}
+		关闭窗口()
 	}()
 }
