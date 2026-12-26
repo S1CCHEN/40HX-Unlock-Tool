@@ -21,6 +21,16 @@ var (
 	默认项正则 = regexp.MustCompile(`(?m)^\s*default\s+(\{[0-9a-fA-F-]{36}\})`)
 )
 
+// 有启动脚本 ESP 根目录上的 startup.nsh 才是解锁固件真正的执行入口。
+func 有启动脚本() bool {
+	卷 := esp卷路径()
+	if 卷 == "" {
+		return false
+	}
+	信息, err := os.Stat(filepath.Join(卷, "startup.nsh"))
+	return err == nil && 信息.Size() > 0
+}
+
 // 查固件启动项 返回「40HX Unlock」启动项 GUID 与当前固件默认项 GUID。
 func 查固件启动项() (启动项, 默认项 string) {
 	输出 := 执行(25*time.Second, "bcdedit.exe", "/enum", "firmware").输出
