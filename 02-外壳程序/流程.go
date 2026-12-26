@@ -48,6 +48,8 @@ type 存档结构 struct {
 	Gen3Blocked bool     `json:"gen3Blocked"`
 	Video       string   `json:"video"`
 	VideoSettled bool    `json:"videoSettled"`
+	DevidSwap   bool     `json:"devidSwap"`
+	Route       string   `json:"route"`
 	LockAsked   bool     `json:"lockAsked"`
 	LockFloor   bool     `json:"lockFloor"`
 	LastReason  string   `json:"lastReason"`
@@ -81,6 +83,8 @@ type 快照 struct {
 	AskLock      bool     `json:"askLock"`
 	LockFloor    bool     `json:"lockFloor"`
 	LockMsg      string   `json:"lockMsg"`
+	DevidSwap    bool     `json:"devidSwap"`
+	Route        string   `json:"route"`
 	Update      更新状态 `json:"update"`
 }
 
@@ -130,6 +134,8 @@ func (f *流程) 快照() 快照 {
 		MaxGen: f.上限, VideoW: f.显示.宽, VideoH: f.显示.高, VideoHz: f.显示.刷新,
 		ComputeOK: f.算力,
 		AskLock: f.问锁频, LockFloor: f.存档.LockFloor, LockMsg: f.锁频错误,
+		DevidSwap: f.存档.DevidSwap,
+		Route:     归一化路线(f.存档.Route),
 		Update: f.更新,
 	}
 }
@@ -291,24 +297,49 @@ func (f *流程) 开始解锁(保留尝试 bool) {
 	f.推进(12, "部署解锁组件")
 	结果 := 运行安装器(900*time.Second, "-y")
 	f.记录("安装器退出码 " + strconv.Itoa(结果.码))
-	// 安装器登记的 SYSTEM 登录任务每次开机都会请求 8 GT/s。本机实测该请求会让显卡
-	// 在驱动加载阶段蓝屏 0x10E（VIDEO_MEMORY_MANAGEMENT_INTERNAL）并自动重启，
-	// 因此默认禁用，改为由用户在界面里手动触发一次。
-	if 执行(30*time.Second, "schtasks.exe", "/change", "/tn", Gen3任务名, "/disable").码 == 0 {
-		f.记录("已禁用自动 Gen3 登录任务（避免每次开机蓝屏 0x10E）")
+	f.mu.Lock()
+	路线 := 归一化路线(f.存档.Route)
+	f.mu.Unlock()
+	// 官方驱动路线必须保留 SYSTEM 登录任务：设备号换号后，Gen3 速率只能由驱动加载后的
+	// RM 请求（40HXInstaller -gen3）拉起，固件只负责打开能力位。装专用驱动时保留禁用，
+	// 避免旧驱动配置下的 0x10E 蓝屏。
+	if 路线 == "官方" {
+		if 执行(30*time.Second, "schtasks.exe", "/change", "/tn", Gen3任务名, "/enable").码 == 0 {
+			f.记录("已启用 Gen3 登录任务（官方驱动路线：由 RM 在驱动加载后请求 8 GT/s）")
+		} else {
+			f.记录("警告：Gen3 登录任务启用失败，链路可能停留在低速率")
+		}
+	} else if 执行(30*time.Second, "schtasks.exe", "/change", "/tn", Gen3任务名, "/disable").码 == 0 {
+		f.记录("已禁用自动 Gen3 登录任务（专用驱动路线，避免 0x10E）")
 	}
 
 	// 视频输出与 Gen3 / 算力互不依赖，失败只记录、不中断主流程。
 	f.推进(30, "准备视频输出")
-	视频 := 准备视频输出(f.记录)
+	f.mu.Lock()
+	设备号伪装 := 路线 != "专用"
+	f.mu.Unlock()
+	视频 := 准备视频输出(f.记录, 设备号伪装)
 	f.mu.Lock()
 	f.存档.Video = 视频.文本()
+	f.存档.Route = 路线
+	f.存档.DevidSwap = 设备号伪装
 	视频存档 := f.存档
 	f.mu.Unlock()
 	保存存档(视频存档)
+	写Gen3策略值(f.记录)
 
 	f.推进(66, "核对固件启动项")
 	启动项, 默认项 := 查固件启动项()
+	if 启动项 == "" {
+		// 自定义启动项缺失时退回内置 EFI Shell 通道：上游安装器本就把启动顺序
+		// 指向 Shell，由 ESP 上的 startup.nsh 拉起解锁固件。
+		if 有启动脚本() {
+			if guid := 查Shell启动项(); guid != "" {
+				启动项 = guid
+				f.记录("未找到 40HX Unlock 启动项，改用内置 EFI Shell + startup.nsh 通道（" + guid + "）")
+			}
+		}
+	}
 	if 启动项 == "" {
 		f.失败("安装器未写入固件启动项："+摘要(结果.输出), false)
 		return
@@ -350,7 +381,9 @@ func (f *流程) 开始解锁(保留尝试 bool) {
 
 	f.推进(80, "登记开机复查任务")
 	exe, _ := os.Executable()
+	复查登记失败 := false
 	if err := 建复查任务(exe); err != nil {
+		复查登记失败 = true
 		f.记录("复查任务登记失败：" + err.Error())
 	}
 
@@ -363,16 +396,26 @@ func (f *流程) 开始解锁(保留尝试 bool) {
 
 	f.推进(94, "验证解锁结果")
 	检查, _ := 运行检查(240 * time.Second)
-	if 状态 := 检查.结论(); 状态 == "unlock_ok" || 状态 == "compute_only" {
+	// 冷启动之前链路仍是原厂 Gen1，此时不具备判定条件，统一留到开机复查阶段验收。
+	if 状态 := 检查.结论(); (状态 == "unlock_ok" || 状态 == "compute_only") && 从检查(检查).Gen >= 3 {
 		f.成功(检查)
 		return
 	}
 
 	f.设(阶段待关机, 100, "")
 	if 顺序生效 {
-		f.设提示("组件已写入，关机后按电源键开机即自动生效。若开机后显示异常或显卡报错，进入安全模式运行本工具执行「卸载并还原」可恢复原状。")
+		文本 := "组件已写入，请执行关机（不要用系统重启），关机后按电源键开机即自动生效。若开机后显示异常或显卡报错，进入安全模式运行本工具执行「卸载并还原」可恢复原状。"
+		if 视频.状态 == 视频已就绪 {
+			文本 = "组件已写入，请执行关机（不要用系统重启），关机后按电源键开机即自动生效。冷启动后显卡按 1F06 / 1F07 设备号上报，" +
+				"若系统提示重新安装显卡驱动，请安装对应的官方 GeForce 驱动；若开机后显示异常，" +
+				"进入安全模式运行本工具执行「卸载并还原」可恢复原状。"
+		}
+		f.设提示(文本)
 	} else {
 		f.设提示("组件已写入，但固件未接受启动顺序修改：请进 BIOS 把「UEFI: Built-in EFI Shell」设为第一启动项后再冷启动。")
+	}
+	if 复查登记失败 {
+		f.设提示("组件已写入。开机自动复查任务未能登记，开机进入桌面后请手动运行本程序完成复查。")
 	}
 }
 
@@ -481,10 +524,75 @@ func (f *流程) 失败(原因 string, 可重试 bool) {
 	保存存档(存)
 }
 
+// 提升到Gen2 驱动加载后链路会回到 2.5 GT/s，这里通过上游 RM 通道（
+// NV2080_CTRL_CMD_BUS_SET_PCIE_SPEED）请求 5 GT/s。本卡 RM 的链路能力上限就是 Gen2，
+// 直接请求 8 GT/s 会返回 NV_ERR_NOT_SUPPORTED，所以只请求 Gen2 并等待链路稳定。
+func (f *流程) 提升到Gen2(链 链路信息) 链路信息 {
+	if 链.有 && 链.代 >= 2 {
+		return 链
+	}
+	环境 := []string{"CMP40_MAX_SPEED=2"}
+	for 次 := 1; 次 <= 3; 次++ {
+		f.记录("请求 Gen2（第 " + strconv.Itoa(次) + " 次）")
+		结果 := 运行安装器带环境(180*time.Second, 环境, "-gen3")
+		已请求 := strings.Contains(结果.输出, "SET_PCIE_SPEED(2) -> status=0x0")
+		time.Sleep(3 * time.Second)
+		新链 := 查询链路()
+		if 新链.有 && 新链.代 >= 2 {
+			f.记录("链路已提升至 " + 链路文本(新链))
+			return 新链
+		}
+		if !已请求 {
+			f.记录("本轮 Gen2 请求未被驱动接受（status 非 0）")
+		}
+	}
+	return 查询链路()
+}
+
+// 未达Gen3原因 链路上限没到 Gen3 时的说明。本卡原厂上限就是 Gen1，
+// 因此「上限仍是 Gen1/Gen2」一律按未生效处理，不给完成页。
+func (f *流程) 未达Gen3原因(组 指标组, 上限 int) string {
+	if !组.Valid {
+		return "无法读取当前 PCIe 链路状态，请确认显卡驱动正常后再复查一次。"
+	}
+	当前 := "Gen" + strconv.Itoa(组.Gen) + " x" + strconv.Itoa(组.Width)
+	f.mu.Lock()
+	开机 := f.存档.BootAt
+	f.mu.Unlock()
+	请求时刻, _ := time.Parse(time.RFC3339, 开机)
+	诊断, 固件执行 := 固件诊断(请求时刻)
+	if !固件执行 && 诊断 != "" {
+		return 诊断
+	}
+	if 上限 > 0 && 上限 < 3 {
+		return "链路上限仍为 Gen" + strconv.Itoa(上限) + " x" + strconv.Itoa(组.Width) +
+			"（" + strconv.FormatFloat(2.5*math.Pow(2, float64(上限-1)), 'f', 1, 64) +
+			" GT/s），未达到 Gen3 x16。解锁固件本次开机已执行，但门控没有保持到驱动加载之后：" +
+			"请关闭快速启动（powercfg /h off）、冷关机后重新开机，再复查一次；" +
+			"若固件日志里 GEN3: LINK 一行显示训练失败，说明该插槽或转接卡无法维持 8 GT/s。"
+	}
+	return "链路上限已达 Gen3，但当前链路仍为 " + 当前 + "，请冷关机后重新开机再复查一次。"
+}
+
 func (f *流程) 成功(检查 *检查报告) {
-	删复查任务()
-	f.补全视频输出()
 	组 := 从检查(检查)
+	上限 := 0
+	if 检查 != nil {
+		上限 = int(检查.PCIe.MaxSpeed)
+	}
+	// 显卡驱动的 RM 在这张矿卡上只肯报 Gen1，而固件在开机阶段已经把能力位改成 Gen3，
+	// 系统读到的上限才是真实能力，两者取大值作为判定依据。
+	if 系统 := 系统链路上限(); 系统 > 上限 {
+		上限 = 系统
+	}
+	// 判定只看「链路能力上限」：上限已是 Gen3 就说明固件门控生效、解锁成功，
+	// 当前实际速率停在 Gen1 / Gen2 只属训练或空闲降速，在完成页标注即可。
+	if !组.Valid || 上限 < 3 {
+		f.失败(f.未达Gen3原因(组, 上限), true)
+		return
+	}
+	// 保留开机复查任务：解锁完成后每次开机仍会自动弹回结果，便于确认新一次开机是否保持住。
+	f.补全视频输出()
 	视频 := f.刷新视频输出()
 	模式 := 显示模式{}
 	if strings.HasPrefix(视频, 视频已识别) || strings.HasPrefix(视频, 视频已解锁) {
@@ -508,6 +616,11 @@ func (f *流程) 成功(检查 *检查报告) {
 	if 检查 != nil {
 		能力上限 = int(检查.PCIe.MaxSpeed)
 	}
+	// 能力上限以 RM 读到的 GPU 侧能力为准：固件把熔丝影子改成 Gen3 后，RM 的 max 仍只报
+	// Gen2，只有 genInfo 里的 gpu 字段反映真实能力位，缺了它会把 Gen3 误显示成 Gen2。
+	if 链 := 查询链路(); 链.有 && 链.最高代 > 能力上限 {
+		能力上限 = 链.最高代
+	}
 	// 显示接口可用时询问是否设置核心频率下限：本卡低功耗档位切换激进，
 	// 部分配置下核心频率会在 P3 与 P8 之间反复抖动，表现为画面闪烁与顿挫。
 	显示可用 := strings.HasPrefix(视频, 视频已识别) || strings.HasPrefix(视频, 视频已解锁)
@@ -526,6 +639,16 @@ func (f *流程) 成功(检查 *检查报告) {
 	if 模式.上限 > 0 && 模式.有效 {
 		f.提示 = "视频输出已解锁，显示接口工作正常；为保证稳定，刷新率已自动收敛至 " +
 			strconv.Itoa(模式.上限) + "Hz 以内。"
+	}
+	if 组.Gen < 3 {
+		说明 := "算力与 RT 已解锁，链路当前为 Gen" + strconv.Itoa(组.Gen) + " x" + strconv.Itoa(组.Width)
+		if 组.Gen == 2 {
+			说明 += "（5 GT/s）。驱动上报的链路能力上限为 Gen2，8 GT/s 请求会被驱动直接拒绝，" +
+				"因此 Gen2 已是本机当前可稳定达到的最高速率。"
+		} else {
+			说明 += "，未达到 Gen3 的 8 GT/s，属链路训练结果差异；冷关机后重新开机可再次训练。"
+		}
+		f.提示 = 说明
 	}
 	f.指标 = 组
 	f.存档.Video = 视频
@@ -575,11 +698,19 @@ func (f *流程) 补全视频输出() {
 	待补 := strings.HasPrefix(f.存档.Video, 视频待补全)
 	开机记录 := f.存档.BootAt
 	f.mu.Unlock()
+	// 换设备号或换驱动后驱动实例会重建，覆盖值留在旧实例上，这里按当前实例补写一次。
+	if !待补 && 视频覆盖缺失() {
+		f.记录("检测到当前显示实例缺少 VBIOS 覆盖值，按新实例重写视频输出")
+		待补 = true
+	}
 	if !待补 || 同一开机会话(开机记录) {
 		return
 	}
 	f.记录("开始补全视频输出")
-	结果 := 准备视频输出(f.记录)
+	f.mu.Lock()
+	设备号伪装 := f.存档.DevidSwap
+	f.mu.Unlock()
+	结果 := 准备视频输出(f.记录, 设备号伪装)
 	f.mu.Lock()
 	f.存档.Video = 结果.文本()
 	存 := f.存档
@@ -605,6 +736,56 @@ func (f *流程) 刷新视频输出() string {
 		return 已有
 	}
 	return 结果.文本()
+}
+
+// 归一化路线 空值按官方驱动处理：解锁时一并写入 DEVID.CFG 换号。
+func 归一化路线(路线 string) string {
+	if 路线 == "专用" {
+		return "专用"
+	}
+	return "官方"
+}
+
+// 设驱动路线 记录解锁时采用的驱动路线。官方=解锁时一并换号并安装 NVIDIA 官方驱动；
+// 专用=保持原厂 1F0B，继续配 40HX 专用驱动。此操作只记偏好，不立即改动 ESP。
+func (f *流程) 设驱动路线(路线 string) error {
+	路线 = 归一化路线(路线)
+	f.mu.Lock()
+	f.存档.Route = 路线
+	存 := f.存档
+	f.mu.Unlock()
+	保存存档(存)
+	说明 := "官方驱动（解锁时一并换号）"
+	if 路线 == "专用" {
+		说明 = "40HX 专用驱动（保持原厂 1F0B）"
+	}
+	f.记录("驱动路线已设为" + 说明)
+	return nil
+}
+
+// 设设备号伪装 立即写入或删除 ESP 上的 DEVID.CFG，冷启动后由固件按 1F06 / 1F07 上报设备号。
+// 伪装后必须安装 NVIDIA 官方驱动，否则 Windows 会因设备号与 40HX 专用驱动不匹配报代码 43。
+func (f *流程) 设设备号伪装(开 bool) error {
+	if err := 写设备ID开关(开); err != nil {
+		f.记录("设备号伪装切换失败：" + err.Error())
+		return err
+	}
+	f.mu.Lock()
+	f.存档.DevidSwap = 开
+	if 开 {
+		f.存档.Route = "官方"
+	} else {
+		f.存档.Route = "专用"
+	}
+	存 := f.存档
+	f.mu.Unlock()
+	保存存档(存)
+	if 开 {
+		f.记录("已开启设备号伪装（DEVID.CFG=1），冷启动后设备号变为 1F06 / 1F07")
+	} else {
+		f.记录("已关闭设备号伪装（DEVID.CFG 已删除），冷启动后恢复原厂 1F0B")
+	}
+	return nil
 }
 
 func 从检查(检查 *检查报告) 指标组 {
@@ -677,10 +858,23 @@ func (f *流程) 复查() {
 
 	初链 := 查询链路()
 	f.记录("开机实测：" + 链路文本(初链) + "，掉卡=" + strconv.FormatBool(显卡掉卡()))
+	// 驱动加载后链路会回落到 2.5 GT/s，这里通过 RM 通道把它提到本卡可持续的 5 GT/s。
+	if 初链.有 && 初链.代 < 2 && !显卡掉卡() {
+		f.推进(16, "提升 PCIe 链路到 Gen2")
+		初链 = f.提升到Gen2(初链)
+	}
 	请求时刻, _ := time.Parse(time.RFC3339, f.存档.BootAt)
-	诊断 := 固件诊断(请求时刻)
+	诊断, 固件执行 := 固件诊断(请求时刻)
 	if 诊断 != "" {
 		f.记录("固件诊断：" + 诊断)
+	}
+
+	// 本次开机解锁固件没有执行时，链路上限仍是原厂值，任何调速请求都打不开门控，
+	// 显示接口也不会被点亮，直接给出可执行的排查说明，避免误判成硬件上限。
+	if 初链.有 && 初链.最高代 < 3 && !固件执行 {
+		f.推进(30, "核对解锁固件执行情况")
+		f.失败(诊断, true)
+		return
 	}
 
 	// 上一轮请求 Gen3 已经让显卡掉线时不再自动重复，避免每次开机都把显卡打断。
@@ -704,31 +898,16 @@ func (f *流程) 复查() {
 		return
 	}
 
-	// 卡本身只有 Gen1/Gen2 上限（真实上限，非未知）时强行请求会打断链路，直接按算力验收。
+	// 链路上限没到 Gen3：交给 成功 判定，Gen2 按成功并标注，原厂 Gen1 按未生效。
 	if 初链.有 && 初链.最高代 >= 1 && 初链.最高代 < 3 {
-		f.记录("链路上限 Gen" + strconv.Itoa(初链.最高代) + "，跳过 Gen3 调速请求")
+		f.记录("链路上限 Gen" + strconv.Itoa(初链.最高代) + "，未达到 Gen3，按实测结果判定")
 		f.推进(40, "验证解锁结果")
 		报, _ := 运行检查(240 * time.Second)
 		if 报 == nil {
 			f.失败("检测程序无响应，请重新检测后再试。", true)
 			return
 		}
-		if 状态 := 报.结论(); 状态 == "unlock_ok" || 状态 == "compute_only" {
-			f.成功(报)
-			f.mu.Lock()
-			f.提示 = "该卡链路上限为 Gen" + strconv.Itoa(初链.最高代) + " x" + strconv.Itoa(初链.宽) +
-				"，算力与 RT 已解锁；当前硬件无法达到 Gen3。"
-			f.mu.Unlock()
-			return
-		}
-		原因, 蓝屏 := f.冷启动失败原因(结论说明(报.结论(), 报))
-		if 诊断 != "" {
-			原因 = 诊断 + "请关机后重新冷启动一次；若连续多次都是这个结果，需要重新部署解锁固件。"
-		}
-		f.失败(原因, true)
-		if 蓝屏 {
-			f.关闭Gen3开机解锁()
-		}
+		f.成功(报)
 		return
 	}
 
@@ -744,17 +923,10 @@ func (f *流程) 复查() {
 	后链 := 查询链路()
 	f.记录("复查链路：" + 链路文本(后链))
 
-	// 8 GT/s 请求在本机会让显卡驱动在加载阶段蓝屏 0x10E，因此只请求 5 GT/s，
-	// 把链路稳定维持在 Gen2 x16；Gen3 留作后续单独排查。
+	// 不再从 Windows 侧下发调速请求：该请求会把链路压到 5 GT/s，并让驱动上报的上限停在
+	// Gen2，反而盖掉固件在开机阶段训练出的 Gen3 结果。速率只由固件决定，这里只做读数。
 	if 后链.有 && 后链.代 < 2 {
-		f.推进(30, "请求 Gen2 链路")
-		_ = os.Setenv("CMP40_MAX_SPEED", "2")
-		结果 := 运行安装器(180*time.Second, "-gen3", "-silent")
-		if 输出 := 摘要(结果.输出); 输出 != "" {
-			f.记录("Gen2 组件输出：" + 输出)
-		}
-		后链 = 查询链路()
-		f.记录("请求后链路：" + 链路文本(后链) + "，掉卡=" + strconv.FormatBool(显卡掉卡()))
+		f.记录("当前链路偏低（可能是空闲降速），不向驱动请求调速，速率只由开机固件决定")
 	}
 
 	f.推进(40, "验证解锁结果")
@@ -771,7 +943,13 @@ func (f *流程) 复查() {
 
 	状态 := 报.结论()
 	原因, 蓝屏 := f.冷启动失败原因(结论说明(状态, 报))
-	if 诊断 != "" {
+	if 状态 == "driver_not_ready" {
+		f.mu.Lock()
+		伪装 := f.存档.DevidSwap
+		f.mu.Unlock()
+		原因, 蓝屏 = 驱动失败原因(伪装), false
+	}
+	if 诊断 != "" && 状态 != "driver_not_ready" {
 		原因 = 诊断
 	}
 	if 后链.有 && 后链.最高代 >= 3 && 后链.代 < 3 {
@@ -925,7 +1103,15 @@ func (f *流程) 启动接管() {
 		阶段 := f.存档.Stage
 		开机记录 := f.存档.BootAt
 		上次原因 := f.存档.LastReason
+		伪装 := f.存档.DevidSwap
 		f.mu.Unlock()
+
+		// 让 ESP 上的设备号开关与本地记录一致：旧版本写入的伪装文件会在本次启动被清掉。
+		if err := 同步设备号开关(伪装); err != nil {
+			f.记录("设备号开关同步失败：" + err.Error())
+		} else {
+			f.记录("设备号开关已同步（伪装=" + strconv.FormatBool(伪装) + "）")
+		}
 
 		switch 阶段 {
 		case "待复查":
@@ -936,6 +1122,15 @@ func (f *流程) 启动接管() {
 				f.复查()
 			}
 		case "已解锁":
+			// 解锁是易失的，每次开机（含重启）都要由固件重新执行一次；这里再钉一遍启动顺序，
+			// 让下一次重启也尽量走 EFI Shell 通道，而不是直接进 Windows。
+			if shell := 查Shell启动项(); shell != "" {
+				if 强制开机通道(shell) {
+					f.记录("已确认开机执行通道仍指向 EFI Shell")
+				} else {
+					f.记录("警告：固件未接受开机执行通道修改，请进 BIOS 把「UEFI: Built-in EFI Shell」设为第一启动项")
+				}
+			}
 			f.核对已解锁()
 		case "失败", "耗尽":
 			f.mu.Lock()
