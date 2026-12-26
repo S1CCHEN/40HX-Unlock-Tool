@@ -41,6 +41,13 @@
             </div>
             <div class="list" id="reqList"></div>
             <div class="list extra" id="extra" hidden></div>
+            <div class="route" id="routeRow" hidden>
+              <span class="route-l">驱动路线</span>
+              <select id="routeSel" class="route-s">
+                <option value="官方">官方驱动（解锁时一并换号）</option>
+                <option value="专用">40HX 专用驱动（保持 1F0B）</option>
+              </select>
+            </div>
             <div class="note" id="note"></div>
           </div>
         </div>
@@ -102,6 +109,7 @@
       <div class="p-foot">
         <button class="btn" id="main"><span id="label">开始解锁</span></button>
         <button class="link" id="unin" hidden>卸载并还原</button>
+        <button class="link" id="drvLink" hidden>官方驱动</button>
         <button class="link" id="guideLink" hidden>查看排查指引</button>
       </div>
     </div>
@@ -158,9 +166,23 @@
       <li>关机后等待 10–15 秒再开机，条件允许拔掉电源线，确保显卡彻底断电</li>
       <li>显卡插在 CPU 直连 x16 插槽，不要经过 M.2 或芯片组转接</li>
       <li>连续失败两次时，程序会自动用「禁用显卡 → 关机 → 开机后恢复」策略重试</li>
-      <li>全程不要用睡眠、休眠、注销过渡；唤醒不算冷启动</li>
+      <li>全程不要用系统重启、睡眠、休眠、注销过渡；重启与唤醒都不算冷启动</li>
+      <li>若希望系统重启后也能保持点亮，必须在 BIOS 里把「UEFI: Built-in EFI Shell」设为永久第一启动项，并关闭 Fast Boot 与「启动顺序自动恢复」</li>
     </ul>
     <p><b>关于视频输出</b>：仅对物理带 DVI / DP 接口的 40HX 生效，无视频接口的卡不会出现画面。首次解锁成功后，程序会把该输出收敛到同分辨率下不超过 60Hz 的档位以保证稳定；之后你在系统里自行调整的分辨率与刷新率会被保留，程序不再回改。部分高刷新档位在个别卡上存在画面顿挫或黑屏，属已知限制。解锁成功后程序会提示设置核心频率下限，用于消除低功耗档位切换造成的闪烁与顿挫。</p>
+    <p><b>接口点不亮的社区处置顺序</b></p>
+    <ul>
+      <li>先清理显卡输出母座与线材插头（重点除氧化，DP 的 AUX 针脚接触不良会直接无信号）</li>
+      <li>清理后冷关机再开机，多数卡在这一步点亮</li>
+      <li>仍不亮时，换用核显或亮机卡进入系统，重新执行一次「一键解锁」后再冷启动</li>
+    </ul>
+    <p><b>设备管理器提示代码 43</b></p>
+    <ul>
+      <li>设备号已被伪装成 1F06 / 1F07，但仍安装 40HX 专用驱动：安装 NVIDIA 官方 WHQL 驱动（621.40 / 621.47），或在下方关闭设备号伪装后冷启动</li>
+      <li>显示引擎未打开：先确认本次开机解锁固件确实执行过，且显示解锁开关与 VBIOS 覆盖值同时写入，再冷启动一次</li>
+    </ul>
+    <p><b>官方驱动路线</b>：<span id="devidState">当前未开启设备号伪装</span>。开启后固件会把设备号换成 1F07（36 SM，等同 RTX 2070）或 1F06（34 SM，等同 RTX 2060 SUPER），用于安装 NVIDIA 官方驱动；切换后需冷关机再开机生效，若继续使用 40HX 专用驱动会报代码 43。</p>
+    <button class="link" id="devidBtn" type="button">开启设备号伪装</button>
     <p><b>若开机后黑屏或无法开机</b></p>
     <ul>
       <li>显示器接核显或亮机卡进入系统，在设备管理器禁用 40HX，或运行本程序点「卸载并还原」</li>
@@ -170,6 +192,23 @@
     </ul>
     <div class="sheet-foot">
       <button class="btn" id="guide-close">知道了</button>
+    </div>
+  </div>
+</div>
+
+<div class="overlay" id="drv">
+  <div class="sheet">
+    <h3>安装 NVIDIA 官方驱动</h3>
+    <p>开启设备号伪装后，固件在开机阶段把本卡按 GeForce 设备号上报：36 SM 上报 1F07（等同 RTX 2070），34 SM 上报 1F06（等同 RTX 2060 SUPER），随后即可安装 NVIDIA 官方 WHQL 驱动（621.40 / 621.47）。</p>
+    <p><b>当前状态</b>：<span id="drvState">当前未开启设备号伪装</span></p>
+    <ul>
+      <li>开启后必须冷关机再按电源键开机生效，系统重启与唤醒都不算冷启动</li>
+      <li>换号后若继续使用 40HX 专用驱动，Windows 会报代码 43，需先卸载该驱动</li>
+      <li>需要回到原厂设备号时，先卸载官方驱动，再关闭此开关并冷启动</li>
+    </ul>
+    <div class="sheet-foot">
+      <button class="btn ghost" id="drv-close">关闭</button>
+      <button class="btn" id="drvBtn">开启设备号伪装</button>
     </div>
   </div>
 </div>
