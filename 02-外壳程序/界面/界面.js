@@ -122,6 +122,12 @@
     return g > 0 ? 2.5 * Math.pow(2, g - 1) : 0;
   }
 
+  // 链路档位配色：Gen1 红、Gen2 橙、Gen3 绿。
+  function 链路类(g) {
+    if (!g) { return ""; }
+    return g >= 3 ? "good" : (g === 2 ? "mid" : "bad");
+  }
+
   function 渲染完成页(s, 动画) {
     var m = s.metrics || {};
     var 上限 = s.maxGen || 0;
@@ -130,17 +136,30 @@
     var 上限速率 = 代数速率(上限);
     var 当前速率 = 代数速率(当前);
     var 未达标 = 上限 > 0 && 当前 > 0 && 当前 < 上限;
+    var 达Gen3 = 上限 >= 3;
 
-    $("sucH").textContent = 上限 >= 2 ? 代数文本(上限) + " x" + 宽度 + " 已解锁" : "解锁完成";
-    $("sucP").textContent = 上限 > 0
-      ? "链路能力上限已提升至 " + 代数文本(上限) + " x" + 宽度 + "（" + 上限速率.toFixed(1) +
-        " GT/s），并由固件在开机阶段自动保持。"
-      : "算力与 RT 已解锁，链路能力上限保持出厂值。";
+    $("sucH").textContent = 达Gen3 ? "PCIe 3.0 x" + 宽度 + " 已解锁" : "解锁完成";
+    if (!达Gen3 && 上限 > 0) {
+      $("sucP").textContent = "算力与 RT 已解锁；链路能力上限为 " + 代数文本(上限) + " x" + 宽度 +
+        "（" + 上限速率.toFixed(1) + " GT/s），未达到 Gen3。";
+    } else {
+      $("sucP").textContent = 上限 > 0
+        ? "链路能力上限已提升至 " + 代数文本(上限) + " x" + 宽度 + "（" + 上限速率.toFixed(1) +
+          " GT/s），并由固件在开机阶段自动保持。"
+        : "算力与 RT 已解锁，链路能力上限保持出厂值。";
+    }
 
     $("gpuMax").textContent = 上限 > 0 ? 短代数(上限) + " x" + 宽度 : "—";
     $("gpuNow").textContent = 当前 > 0 ? 短代数(当前) + " x" + 宽度 : "—";
-    $("gpuNow").className = 未达标 ? "bad" : "";
-    if (未达标) {
+    $("gpuMax").className = 链路类(上限);
+    // 上限已是 Gen3 时，当前链路偏低属空闲降速（不是解锁失败），用橙色而非红色。
+    // 按阶梯着色：1.0 红、2.0 橙、3.0 绿。判定仍只看能力上限，颜色只作提示。
+    $("gpuNow").className = 链路类(当前);
+    $("m5").className = 链路类(上限);
+    if (!达Gen3) {
+      $("gpuTag").textContent = "已解锁 · 未达 Gen3";
+      $("gpuTag").className = "sc-tag warn";
+    } else if (未达标) {
       $("gpuTag").textContent = "未达上限";
       $("gpuTag").className = "sc-tag warn";
     } else {
@@ -168,13 +187,17 @@
 
     // 三卡并排后不再逐卡写说明，只保留一条需要用户知道的提示。
     var 提醒 = $("sucWarn");
-    if (未达标) {
+    if (!达Gen3) {
+      提醒.hidden = false;
+      提醒.textContent = "链路上限为 " + 代数文本(上限) + " x" + 宽度 + "，未达到 Gen3 x16（8 GT/s）；" +
+        "属链路训练结果差异，冷关机后重新开机可再次训练。";
+    } else if (未达标) {
       提醒.hidden = false;
       提醒.textContent = "当前链路未达到 " + 代数文本(上限) +
         " 上限，属链路训练结果差异，冷启动后可重试；空闲时降至 1.1 属正常降速。";
     } else if (无输出) {
       提醒.hidden = false;
-      提醒.textContent = "未检测到显示输出，可从核显启动后在系统中确认接口状态。";
+      提醒.textContent = "未检测到显示输出：请确认显示器已接在显卡接口并已通电；若仍无信号，检查显卡接口母座针脚是否氧化（DP 的 AUX 针脚接触不良会直接导致不亮）。";
     } else {
       提醒.hidden = true;
       提醒.textContent = "";
@@ -231,6 +254,12 @@
   }
 
   /* ---------- 主渲染 ---------- */
+  function 刷驱动面板(s) {
+    var 开 = !!(s && s.devidSwap);
+    $("drvState").textContent = 开 ? "已开启设备号伪装，冷启动后按 1F06 / 1F07 上报" : "当前未开启设备号伪装";
+    $("drvBtn").textContent = 开 ? "关闭设备号伪装" : "开启设备号伪装";
+  }
+
   function 绘制(s) {
     if (!s) { return; }
     var 失败 = s.phase === "failed" || s.phase === "exhausted";
@@ -238,7 +267,19 @@
 
     ["p1", "p2", "p3"].forEach(function (id) { $(id).classList.add("is-hidden"); });
     $("unin").hidden = !(s.phase === "unlocked" || s.phase === "uninstalling");
+    var 执行中 = s.phase === "installing" || s.phase === "reboot" || s.phase === "rebooting" ||
+      s.phase === "verifying" || s.phase === "uninstalling";
+    $("drvLink").hidden = 执行中 || s.phase !== "locked";
+    $("routeRow").hidden = s.phase !== "locked";
+    if (s.phase === "locked" && document.activeElement !== $("routeSel")) {
+      $("routeSel").value = s.route === "专用" ? "专用" : "官方";
+    }
     $("guideLink").hidden = !(s.phase === "failed" || s.phase === "exhausted");
+    $("devidState").textContent = s.devidSwap
+      ? "当前已开启设备号伪装，冷启动后按 1F06 / 1F07 上报"
+      : "当前未开启设备号伪装";
+    $("devidBtn").textContent = s.devidSwap ? "关闭设备号伪装" : "开启设备号伪装";
+    刷驱动面板(s);
 
     var 徽章 = $("badge");
     徽章.className = "p-badge";
@@ -332,7 +373,7 @@
         $("t2").textContent = "本次开机未生效";
         $("d2").textContent = s.reason || "写入已完成，但开机复查未通过。";
         $("rpTxt").textContent = "未生效";
-        $("hint").textContent = "可以直接再试一次；连续未生效时请按排查指引逐项确认。";
+        $("hint").textContent = "可以直接再试一次；未装驱动时复查必然未通过，需要装官方驱动请回首页点「官方驱动」。";
         主键("再试一次（第 " + (s.attempts + 1) + " 次）");
         break;
 
@@ -559,6 +600,30 @@
 
   $("guideLink").addEventListener("click", function () { $("guide").classList.add("open"); });
   $("guide-close").addEventListener("click", function () { $("guide").classList.remove("open"); });
+
+  $("drvLink").addEventListener("click", function () { 刷驱动面板(当前); $("drv").classList.add("open"); });
+  $("drv-close").addEventListener("click", function () { $("drv").classList.remove("open"); });
+
+  // 设备号伪装开关：只切换 ESP 上的 DEVID.CFG，冷启动后由固件按 1F06 / 1F07 上报。
+  function 切换设备号(按钮) {
+    var 开 = !(当前 && 当前.devidSwap);
+    按钮.disabled = true;
+    请求("/api/devid", "POST", { on: 开 }).then(function (r) {
+      按钮.disabled = false;
+      if (r && r.ok) { 上次签名 = ""; } else if (r && r.error) { alert("切换失败：" + r.error); }
+    }).catch(function () { 按钮.disabled = false; });
+  }
+
+  $("devidBtn").addEventListener("click", function () { 切换设备号(this); });
+  $("drvBtn").addEventListener("click", function () { 切换设备号(this); });
+
+  // 驱动路线：只记录偏好，解锁时据此决定是否一并换号。
+  $("routeSel").addEventListener("change", function () {
+    var 选 = this.value;
+    请求("/api/route", "POST", { route: 选 }).then(function (r) {
+      if (r && r.ok) { 上次签名 = ""; } else if (r && r.error) { alert("设置失败：" + r.error); }
+    });
+  });
 
   $("lock-ok").addEventListener("click", function () { 答复锁频(true); });
   $("lock-skip").addEventListener("click", function () { 答复锁频(false); });
