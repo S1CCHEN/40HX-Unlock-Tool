@@ -101,6 +101,22 @@ h1,h2,h3,p{margin:0;}
 }
 .extra[hidden]{display:none;}
 
+/* 驱动路线：文字 + 小下拉菜单，只在检测页显示 */
+.route{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--ink-2);padding:10px 0 2px;}
+.route[hidden]{display:none;}
+.route-s{
+  margin-left:auto;appearance:none;-webkit-appearance:none;
+  background:var(--surface-2);color:var(--ink);
+  border:1px solid var(--line);border-radius:7px;
+  padding:4px 22px 4px 9px;font-size:12px;font-family:inherit;cursor:pointer;
+  background-image:linear-gradient(45deg,transparent 50%,var(--ink-3) 50%),
+    linear-gradient(135deg,var(--ink-3) 50%,transparent 50%);
+  background-position:calc(100% - 12px) 55%,calc(100% - 8px) 55%;
+  background-size:4px 4px,4px 4px;background-repeat:no-repeat;
+}
+.route-s:hover{border-color:var(--line-strong);}
+.route-s:focus{outline:none;border-color:var(--line-strong);}
+
 /* 圆形进度环，样式对齐完成页对勾外圈，直径较完成页放大一档 */
 .ringp{position:relative;width:172px;height:172px;margin:20px auto 0;flex:0 0 auto;}
 .ringp svg{width:100%;height:100%;display:block;transform:rotate(-90deg);}
@@ -116,13 +132,15 @@ h1,h2,h3,p{margin:0;}
 
 /* 进度页：标题与说明居中，底部提示贴底 */
 #p2 .pane-inner{margin:0;width:100%;height:100%;align-items:center;text-align:center;}
-#p2 .p-title{font-size:22px;text-align:center;}
-#p2 .p-desc{text-align:center;}
-#p2 .ringp{margin:auto;}
-#p2 .hint{margin-top:auto;text-align:center;font-size:11.5px;}
+#p2 .p-title{font-size:20px;text-align:center;}
+#p2 .p-desc{text-align:center;font-size:11.5px;line-height:1.62;max-width:100%;}
+#p2 .ringp{width:150px;height:150px;margin:16px auto 0;flex:0 0 auto;}
+#p2 .rp-num{font-size:32px;}
+#p2 .rp-txt{margin-top:10px;}
+#p2 .hint{margin-top:auto;text-align:center;font-size:11px;}
 .hint{font-size:11px;color:var(--ink-3);line-height:1.6;margin-top:12px;}
 
-.p-foot{padding:10px 28px 6px;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:3px;position:relative;z-index:1;}
+.p-foot{padding:10px 28px 10px;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:6px;position:relative;z-index:1;}
 
 /* 整体背景斜向水印 */
 .wm{position:absolute;inset:0;overflow:hidden;pointer-events:none;user-select:none;z-index:0;}
@@ -140,7 +158,7 @@ h1,h2,h3,p{margin:0;}
 }
 .btn:active{transform:scale(.988);}
 .btn[disabled]{opacity:.5;cursor:default;}
-.link{font-size:11.5px;color:var(--ink-2);align-self:center;padding:2px;}
+.link{font-size:11.5px;color:var(--ink-2);align-self:center;padding:6px 4px;line-height:1.4;}
 
 /* 成功页 */
 #p3 .pane-inner{margin:0;}
@@ -179,6 +197,11 @@ h1,h2,h3,p{margin:0;}
 .sc .kv span{white-space:nowrap;}
 .sc .kv b{margin-left:auto;color:var(--ink);font-weight:600;font-variant-numeric:tabular-nums;text-align:right;}
 .sc .kv b.bad{color:var(--err);}
+.sc .kv b.mid{color:var(--warn);}
+.sc .kv b.good{color:var(--ok);}
+.suc-stats b.good{color:var(--ok);}
+.suc-stats b.mid{color:var(--warn);}
+.suc-stats b.bad{color:var(--err);}
 .sc-note{font-size:10px;line-height:1.55;color:var(--ink-3);}
 .sc-note.bad{
   color:var(--err);background:color-mix(in srgb,var(--err) 10%,transparent);
@@ -210,6 +233,8 @@ h1,h2,h3,p{margin:0;}
 .row.warn .v{color:var(--warn);}
 .row.block .dot{background:var(--err);}
 .row.block .v{color:var(--err);}
+.row.bad .dot{background:var(--err);}
+.row.bad .v{color:var(--err);}
 .fix{font-size:10.5px;line-height:1.55;color:var(--ink-2);padding:3px 0 7px 14px;}
 .fix b{color:var(--err);font-weight:600;}
 .fix b.soft{color:var(--warn);}
