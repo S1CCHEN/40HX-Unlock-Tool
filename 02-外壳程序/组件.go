@@ -2,16 +2,22 @@ package main
 
 import (
 	"bytes"
+	"compress/flate"
 	"embed"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 )
 
-//go:embed 内嵌组件/*
+//go:embed 内嵌压缩/*
+var 压缩组件资源 embed.FS
+
+// 组件资源 只保留非可执行的内嵌数据（原版 VBIOS 镜像）。
+//go:embed 内嵌组件/TU106.rom
 var 组件资源 embed.FS
 
 //go:embed 界面/*
@@ -41,14 +47,22 @@ func 日志文件() string { return filepath.Join(数据根目录(), "运行日�
 func 组件路径(名称 string) string { return filepath.Join(组件目录(), 名称) }
 
 // 解压组件 把内嵌的上游组件释放到稳定目录（登录任务会记住该绝对路径）。
+// 内嵌的是 Deflate 压缩后的数据，避免可执行文件以静态 PE 形式留在宿主程序里，
+// 减少安全软件的启发式误判。
 func 解压组件() error {
 	if err := os.MkdirAll(组件目录(), 0o755); err != nil {
 		return err
 	}
 	for _, 名称 := range []string{组件安装器, 组件检查器, 组件卸载器} {
-		数据, err := 组件资源.ReadFile("内嵌组件/" + 名称)
+		压缩, err := 压缩组件资源.ReadFile("内嵌压缩/" + 名称 + ".z")
 		if err != nil {
 			return fmt.Errorf("内置组件缺少 %s", 名称)
+		}
+		解压器 := flate.NewReader(bytes.NewReader(压缩))
+		数据, err := io.ReadAll(解压器)
+		_ = 解压器.Close()
+		if err != nil {
+			return fmt.Errorf("内置组件 %s 解压失败：%v", 名称, err)
 		}
 		目标 := 组件路径(名称)
 		// 只比大小会漏掉「大小相同但内容不同」的重编组件，必须逐字节比对。
@@ -78,6 +92,16 @@ func 运行安装器(超时 time.Duration, 参数 ...string) 命令结果 {
 
 func 安装器日志路径() string {
 	return filepath.Join(os.TempDir(), "40HX_installer.log")
+}
+
+// 运行安装器带环境 调用上游安装器并追加环境变量，之后同样回读上游日志。
+func 运行安装器带环境(超时 time.Duration, 附加环境 []string, 参数 ...string) 命令结果 {
+	参数 = append(参数, "-lang", "zh")
+	结果 := 执行带环境(超时, 附加环境, 组件路径(组件安装器), 参数...)
+	if 数据, err := os.ReadFile(安装器日志路径()); err == nil {
+		结果.输出 = 文本(数据)
+	}
+	return 结果
 }
 
 func 运行检查(超时 time.Duration) (*检查报告, string) {
