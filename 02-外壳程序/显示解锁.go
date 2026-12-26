@@ -21,6 +21,8 @@ import (
 const (
 	esp原版ROM路径  = `\EFI\40HX\VBIOS.ROM`
 	esp显示开关路径 = `EFI\40HX\DISPLAY.CFG`
+	esp设备ID路径   = `EFI\40HX\DEVID.CFG`
+	设备ID开通内容  = "CMP40HX_DEVID_SWAP_V1=1\n"
 	原版ROM长度     = 0x4FE00
 	参考原版摘要    = "980b52f4220b63acab1f8d34ef018157c16a293402711a6a98cebf215ea9a7b4"
 	视频备份文件名  = "视频输出原值.json"
@@ -183,21 +185,31 @@ func 挂载ESP读ROM() ([]byte, error) {
 	return 数据, nil
 }
 
+// 挂载ESP 返回可读写的 ESP 根路径（带结尾反斜杠）与卸载函数。
+// 系统分区已能取到卷 GUID 时直接使用，取不到才临时挂一个空闲盘符。
+func 挂载ESP() (string, func(), error) {
+	if 卷 := esp卷路径(); 卷 != "" {
+		return 卷, func() {}, nil
+	}
+	盘符 := 空闲盘符()
+	if 盘符 == "" {
+		return "", func() {}, fmt.Errorf("没有空闲盘符用于挂载 ESP")
+	}
+	目标 := 盘符 + ":"
+	if 挂 := 执行(40*time.Second, "mountvol.exe", 目标, "/S"); 挂.码 != 0 {
+		return "", func() {}, fmt.Errorf("挂载 ESP 失败（退出码 %d）", 挂.码)
+	}
+	return 盘符 + `:\`, func() { 执行(40*time.Second, "mountvol.exe", 目标, "/D") }, nil
+}
+
 // 写显示开关 在 ESP 上写入或删除 DISPLAY.CFG。解锁固件只有读到 on，
 // 才会在开机阶段打开显示引擎；没有这个文件就只做算力与链路解锁。
 func 写显示开关(开 bool) error {
-	卷 := esp卷路径()
-	if 卷 == "" {
-		盘符 := 空闲盘符()
-		if 盘符 == "" {
-			return fmt.Errorf("没有空闲盘符用于挂载 ESP")
-		}
-		if 挂 := 执行(40*time.Second, "mountvol.exe", 盘符+":", "/S"); 挂.码 != 0 {
-			return fmt.Errorf("挂载 ESP 失败（退出码 %d）", 挂.码)
-		}
-		defer 执行(40*time.Second, "mountvol.exe", 盘符+":", "/D")
-		卷 = 盘符 + `:\`
+	卷, 卸载, err := 挂载ESP()
+	if err != nil {
+		return err
 	}
+	defer 卸载()
 	路径 := 卷 + esp显示开关路径
 	if !开 {
 		_ = os.Remove(路径)
@@ -208,6 +220,47 @@ func 写显示开关(开 bool) error {
 		return fmt.Errorf("写入 DISPLAY.CFG 失败：%v", err)
 	}
 	return nil
+}
+
+// 写设备ID开关 在 ESP 上写入或删除 DEVID.CFG。解锁固件只有读到 1，
+// 才会在开机阶段把显卡设备号换成 1F06 / 1F07，让官方 NVIDIA 驱动接管这张卡；
+// 没有这个文件时显卡保持原厂 1F0B，显示输出只能依赖通用路径。
+func 写设备ID开关(开 bool) error {
+	卷, 卸载, err := 挂载ESP()
+	if err != nil {
+		return err
+	}
+	defer 卸载()
+	路径 := 卷 + esp设备ID路径
+	if !开 {
+		_ = os.Remove(路径)
+		return nil
+	}
+	_ = os.MkdirAll(filepath.Dir(路径), 0o755)
+	if err := os.WriteFile(路径, []byte(设备ID开通内容), 0o644); err != nil {
+		return fmt.Errorf("写入 DEVID.CFG 失败：%v", err)
+	}
+	return nil
+}
+
+// 同步设备号开关 让 ESP 上的 DEVID.CFG 与本地记录保持一致。旧版本会无条件打开伪装，
+// 升级后首次运行时需要按记录把它关掉，避免继续以 1F06 / 1F07 上报而与专用驱动冲突。
+func 同步设备号开关(开 bool) error {
+	卷, 卸载, err := 挂载ESP()
+	if err != nil {
+		return err
+	}
+	defer 卸载()
+	路径 := 卷 + esp设备ID路径
+	_, 错 := os.Stat(路径)
+	if 开 == (错 == nil) {
+		return nil
+	}
+	if !开 {
+		return os.Remove(路径)
+	}
+	_ = os.MkdirAll(filepath.Dir(路径), 0o755)
+	return os.WriteFile(路径, []byte(设备ID开通内容), 0o644)
 }
 
 func 空闲盘符() string {
@@ -553,7 +606,29 @@ func 生成补丁ROM(原 []byte) ([]byte, error) {
 		copy(raw[DISP偏移:], 编码PS6(档.DISP[0], 档.DISP[1], 档.DISP[2]))
 	}
 
-	// 7. 重算被改动分段的 sum8 校验
+	// 7. PCIe 链路策略：矿卡 devinit 这两处只按 Gen1 / Gen2 写，零售 RTX 2060S / 2070 不一样。
+	//    0x0008841C（XVE 私有控制 1）写成 0x60B4AD00 才打开 Gen2 / Gen3 协议与 8 GT/s 覆盖；
+	//    0x00088610（VSEC 层级）零售卡是 0x1001，矿卡是 0x1。驱动每次初始化都会照 ROM 的
+	//    devinit 重写这两处，因此固件在开机阶段设好的 Gen3 策略会被覆盖回 Gen1 / Gen2，
+	//    RM 随后以「不支持」拒绝提速。改在 ROM 里，驱动自己就会把 Gen3 策略写回去。
+	if err := 替换块(raw, 0x07A99, "6e1c840800ffffffff00200000", "6e1c840800ffffffff00adb460"); err != nil {
+		return nil, fmt.Errorf("XVE 私有控制寄存器：%v", err)
+	}
+	if err := 替换块(raw, 0x0DA93, "1086080001000000", "1086080001100000"); err != nil {
+		return nil, fmt.Errorf("VSEC 层级寄存器：%v", err)
+	}
+
+	// 8. LPWR_PCIE 五条记录的第 9 字节：矿卡是 0xFB，零售 RTX 2060S / 2070 是 0xF8。
+	// 这张表是驱动低功耗 PCIe 策略的数据源，该字节的低 2 位被驱动当成链路速率上限解释，
+	// 置位时驱动只肯认 Gen1，连 Gen2 的提速请求都会以「不支持」拒绝。
+	低功耗基数 := 0x2DC58
+	for i := 0; i < 5; i++ {
+		if err := 应用补丁(raw, []补丁字节{{低功耗基数 + 12*i, 0xFB, 0xF8}}); err != nil {
+			return nil, fmt.Errorf("LPWR_PCIE[%d]：%v", i, err)
+		}
+	}
+
+	// 9. 重算被改动分段的 sum8 校验
 	修正段校验(raw, 0x00000, 0x0F400)
 	修正段校验(raw, 0x20400, 0x2BA00)
 	修正段校验(raw, 0x2BA00, 0x4E200)
@@ -722,8 +797,7 @@ func 显卡类键() (string, error) {
 			continue
 		}
 		路径 := 键显示类 + `\` + 子
-		匹配, _ := 读字符串值(路径, "MatchingDeviceId")
-		if strings.Contains(strings.ToUpper(匹配), 显卡匹配) {
+		if 是40HX显示键(路径) {
 			命中 = append(命中, 路径)
 		}
 	}
@@ -736,8 +810,25 @@ func 显卡类键() (string, error) {
 	return 命中[0], nil
 }
 
-/* ---------------- 注册表备份与还原 ---------------- */
+// 写Gen3策略值 补写显卡驱动的 PCIe 调速策略位。显卡驱动重装或降级时会把整个
+// 显示适配器注册表键重建，这两个值会一起丢失，链路能力随即被驱动夹回 Gen1，
+// 因此每次解锁都重新写一遍。
+func 写Gen3策略值(记录 func(string)) {
+	键, err := 显卡类键()
+	if err != nil {
+		if 记录 != nil {
+			记录("跳过 Gen3 策略值：" + err.Error())
+		}
+		return
+	}
+	_ = 写数值值(键, "RMPcieLinkSpeed", 5)
+	_ = 写数值值(键, "EnablePCIeGen3", 1)
+	if 记录 != nil {
+		记录("已写入 Gen3 策略值：RMPcieLinkSpeed=5、EnablePCIeGen3=1")
+	}
+}
 
+/* ---------------- 注册表备份与还原 ---------------- */
 // 单个原值 / 视频备份结构 直接序列化为 JSON，字段必须是导出名。
 type 单个原值 struct {
 	Has  bool   `json:"has"`
@@ -813,6 +904,17 @@ func 写入视频键(键 string, 补丁 []byte) error {
 		_ = 删数值(键, 名)
 	}
 	return nil
+}
+
+// 视频覆盖缺失 当前活跃显卡类实例上没有 VBIOS 覆盖值。换设备号或换驱动后驱动实例会重建，
+// 覆盖值留在旧实例键上，新实例必须按当前键重写一次，否则显示接口不会点亮。
+func 视频覆盖缺失() bool {
+	键, err := 显卡类键()
+	if err != nil {
+		return false
+	}
+	_, 数据, 有 := 读原始值(键, "vbios")
+	return !有 || len(数据) == 0
 }
 
 /* ---------------- 设备与状态验证 ---------------- */
@@ -940,7 +1042,9 @@ func 显示解锁实验() bool {
 
 // 准备视频输出 一次性完成视频接口解锁，任何一步失败都只影响视频输出，不阻断 Gen3 与算力解锁。
 // 本阶段 PDISP 尚未解锁，实际点亮必须等本次关机后的冷启动，因此未点亮会记为「已就绪」。
-func 准备视频输出(记录 func(string)) 视频输出结果 {
+// 设备号伪装默认关闭：开启后设备号变成 1F06 / 1F07，必须配合官方 GeForce 驱动，
+// 否则 Windows 会因设备号与 40HX 专用驱动不匹配报代码 43。
+func 准备视频输出(记录 func(string), 设备号伪装 bool) 视频输出结果 {
 	if 记录 == nil {
 		记录 = func(string) {}
 	}
@@ -1012,6 +1116,17 @@ func 准备视频输出(记录 func(string)) 视频输出结果 {
 		return 视频输出结果{状态: 视频待补全, 说明: "VBIOS 覆盖已写入，但未能打开显示解锁开关"}
 	}
 	记录("视频输出：显示解锁开关已打开（DISPLAY.CFG=on），冷启动后由固件打开显示引擎")
+	if 设备号伪装 {
+		if err := 写设备ID开关(true); err != nil {
+			记录("视频输出：设备 ID 换号开关写入失败，显示接口仍按原厂 1F0B 初始化 —— " + err.Error())
+		} else {
+			记录("视频输出：设备 ID 换号开关已打开（DEVID.CFG=1），冷启动后固件按 1F06 / 1F07 上报设备号")
+		}
+	} else if err := 写设备ID开关(false); err != nil {
+		记录("视频输出：设备 ID 换号开关关闭失败 —— " + err.Error())
+	} else {
+		记录("视频输出：保持原厂设备号 1F0B（DEVID.CFG 未启用）")
+	}
 
 	记录("视频输出：覆盖值已写入（原版来源 " + 来源 + "，补丁 " +
 		strconv.Itoa(len(补丁)) + " 字节）")
@@ -1027,6 +1142,20 @@ func 还原视频输出(记录 func(string)) {
 	if 记录 == nil {
 		记录 = func(string) {}
 	}
+	// 两个 ESP 开关无论注册表能否恢复都要关掉，否则固件会继续按解锁路径初始化显卡。
+	defer func() {
+		if err := 写显示开关(false); err != nil {
+			记录("还原视频输出：关闭显示解锁开关失败 —— " + err.Error())
+		} else {
+			记录("还原视频输出：已关闭显示解锁开关")
+		}
+		if err := 写设备ID开关(false); err != nil {
+			记录("还原视频输出：删除设备 ID 换号开关失败 —— " + err.Error())
+		} else {
+			记录("还原视频输出：已删除设备 ID 换号开关")
+		}
+	}()
+
 	键, err := 显卡类键()
 	if err != nil {
 		记录("还原视频输出：未找到显卡注册表键 —— " + err.Error())
@@ -1037,13 +1166,8 @@ func 还原视频输出(记录 func(string)) {
 		return
 	}
 	记录("还原视频输出：显卡注册表已恢复为安装前状态")
-	if err := 写显示开关(false); err != nil {
-		记录("还原视频输出：关闭显示解锁开关失败 —— " + err.Error())
-	} else {
-		记录("还原视频输出：已关闭显示解锁开关")
-	}
 
-	if 实例, _, 有 := 找40HX(); 有 {
+	if 实例, _, _, 有 := 找40HX(); 有 {
 		if err := 重启显卡设备(实例); err != nil {
 			记录("还原视频输出：重启显卡设备失败 —— " + err.Error())
 		}
