@@ -16,13 +16,20 @@ const (
 	键电源     = `SYSTEM\CurrentControlSet\Control\Session Manager\Power`
 	键内存完整 = `SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity`
 	显卡匹配   = "VEN_10DE&DEV_1F0B"
+	显示类标识 = "CC_030"
 
 	档正常 = "ok"
 	档建议 = "sug"
 	档提醒 = "warn"
 	档跳过 = "skip"
 	档阻断 = "block"
+	// 档问题 只在界面上标红，不计入阻断与警告，避免把「尚未冷启动」当成硬性阻断。
+	档问题 = "bad"
 )
+
+// 换号匹配 DEVID 换号后 40HX 会以 1F06 / 1F07 出现。零售版 RTX 2060S / 2070
+// 使用同一组设备号，因此这两组必须同时带显示控制器类（CC_0302）才认定为本卡。
+var 换号匹配 = []string{"VEN_10DE&DEV_1F06", "VEN_10DE&DEV_1F07"}
 
 // 检测项 与界面约定的单行检测结果。字段名必须是 ASCII，否则 json 无法导出。
 type 检测项 struct {
@@ -40,6 +47,7 @@ type 环境报告 struct {
 	有显卡      bool
 	显卡实例    string
 	显卡名      string
+	显卡设备号  string
 	显卡已禁用  bool
 	其它显示    bool
 	驱动版本    string
@@ -65,7 +73,7 @@ func 采集环境() 环境报告 {
 	报 := 环境报告{采集于: time.Now()}
 	报.UEFI = 是UEFI()
 
-	报.显卡实例, 报.显卡名, 报.有显卡 = 找40HX()
+	报.显卡实例, 报.显卡名, 报.显卡设备号, 报.有显卡 = 找40HX()
 	报.显卡已禁用 = 报.有显卡 && 设备已禁用(报.显卡实例)
 	报.其它显示 = 有其它显示设备()
 	报.驱动版本 = 读显卡驱动版本()
@@ -180,10 +188,17 @@ func A4G项(链 链路信息) 检测项 {
 
 func 显卡项(报 环境报告) 检测项 {
 	if 报.有显卡 {
-		return 检测项{ID: "gpu", Group: "extra", Name: "显卡识别", Value: 报.显卡名 + " · 1F0B", Status: 档正常}
+		值 := 报.显卡名
+		if 报.显卡设备号 != "" {
+			值 += " · " + 报.显卡设备号
+			if 报.显卡设备号 != "1F0B" {
+				值 += "（已换号）"
+			}
+		}
+		return 检测项{ID: "gpu", Group: "extra", Name: "显卡识别", Value: 值, Status: 档正常}
 	}
 	return 检测项{ID: "gpu", Group: "extra", Name: "显卡识别", Value: "未检测到", Status: 档阻断,
-		Why: "未找到 VEN_10DE&DEV_1F0B，请确认 40HX 已插稳、供电正常后再检测。"}
+		Why: "未找到 VEN_10DE&DEV_1F0B（或换号后的 1F06 / 1F07），请确认 40HX 已插稳、供电正常后再检测。"}
 }
 
 func 驱动项(版本 string) 检测项 {
@@ -224,16 +239,20 @@ func 插槽项() 检测项 {
 }
 
 func 链路项(链 链路信息) 检测项 {
-	switch {
-	case 链.有 && 链.代 >= 3:
-		return 检测项{ID: "link", Group: "extra", Name: "当前链路",
-			Value: "Gen" + strconv.Itoa(链.代) + " x" + strconv.Itoa(链.宽), Status: 档建议}
-	case 链.有:
-		return 检测项{ID: "link", Group: "extra", Name: "当前链路",
-			Value: "Gen" + strconv.Itoa(链.代) + " x" + strconv.Itoa(链.宽) + "（未解锁）", Status: 档建议}
-	default:
+	if !链.有 {
 		return 检测项{ID: "link", Group: "extra", Name: "当前链路", Value: "未提供", Status: 档跳过,
 			Why: "需驱动就绪后才能读取链路，不影响写入。"}
+	}
+	值 := "Gen" + strconv.Itoa(链.代) + " x" + strconv.Itoa(链.宽) + "（上限 Gen" + strconv.Itoa(链.最高代) + "）"
+	switch {
+	case 链.最高代 >= 3:
+		return 检测项{ID: "link", Group: "extra", Name: "当前链路", Value: 值, Status: 档正常}
+	case 链.最高代 == 2:
+		return 检测项{ID: "link", Group: "extra", Name: "当前链路", Value: 值, Status: 档提醒,
+			Why: "链路上限为 Gen2，未达到 Gen3；冷启动后仍如此，说明该插槽或转接卡无法维持 8 GT/s。"}
+	default:
+		return 检测项{ID: "link", Group: "extra", Name: "当前链路", Value: 值, Status: 档问题,
+			Why: "链路上限仍是原厂 Gen1，说明 Gen3 尚未生效；执行解锁后必须冷关机再开机才会提升。"}
 	}
 }
 
@@ -307,18 +326,68 @@ func 加密项(加密 int, 有值 bool) 检测项 {
 
 /* ---------------- 单项探测 ---------------- */
 
-func 找40HX() (实例, 名称 string, 找到 bool) {
+// 是40HX设备 判断 PCI 枚举下的设备键是否属于本卡。原厂 1F0B 直接认定；
+// 换号后的 1F06 / 1F07 还必须在硬件 ID 里带显示控制器类，避免误判零售卡。
+func 是40HX设备(键路径, 子键名 string) bool {
+	上 := strings.ToUpper(子键名)
+	if strings.Contains(上, 显卡匹配) {
+		return true
+	}
+	for _, 号 := range 换号匹配 {
+		if strings.Contains(上, 号) {
+			// 换号后设备类码是 CC_0300（零售 GeForce），而 Class 实例键的 HardwareID
+			// 不一定带 CC_ 前缀，只按设备号匹配即可，避免显示覆盖写不进去。
+			return true
+		}
+	}
+	return false
+}
+
+// 是40HX显示键 判断显示适配器 Class 分支下的实例键是否属于本卡。
+func 是40HX显示键(键路径 string) bool {
+	匹配, _ := 读字符串值(键路径, "MatchingDeviceId")
+	上 := strings.ToUpper(匹配)
+	if strings.Contains(上, 显卡匹配) {
+		return true
+	}
+	for _, 号 := range 换号匹配 {
+		if strings.Contains(上, 号) {
+			return true
+		}
+	}
+	return false
+}
+
+// 取设备号 从 PCI 子键名里取出 1F0B / 1F06 / 1F07，用于界面回显。
+func 取设备号(子键名 string) string {
+	上 := strings.ToUpper(子键名)
+	for _, 号 := range append([]string{显卡匹配}, 换号匹配...) {
+		if i := strings.Index(上, 号); i >= 0 {
+			return 号[strings.LastIndex(号, "DEV_")+4:]
+		}
+	}
+	return ""
+}
+
+func 找40HX() (实例, 名称, 设备号 string, 找到 bool) {
 	for _, 子 := range 枚举子键(键PCI枚举) {
-		if !strings.Contains(strings.ToUpper(子), 显卡匹配) {
+		if !strings.Contains(strings.ToUpper(子), "VEN_10DE&DEV_1F") {
 			continue
 		}
-		for _, 例 := range 枚举子键(键PCI枚举 + `\` + 子) {
-			描述, _ := 读字符串值(键PCI枚举+`\`+子+`\`+例, "DeviceDesc")
-			return 子 + `\` + 例, 清理描述(描述), true
+		设备键 := 键PCI枚举 + `\` + 子
+		for _, 例 := range 枚举子键(设备键) {
+			路径 := 设备键 + `\` + 例
+			if !是40HX设备(路径, 子) {
+				continue
+			}
+			描述, _ := 读字符串值(路径, "DeviceDesc")
+			return 子 + `\` + 例, 清理描述(描述), 取设备号(子), true
 		}
-		return 子, "", true
+		if 是40HX设备(设备键, 子) {
+			return 子, "", 取设备号(子), true
+		}
 	}
-	return "", "", false
+	return "", "", "", false
 }
 
 func 清理描述(s string) string {
@@ -340,6 +409,41 @@ func 设备已禁用(实例 string) bool {
 	return ok && v&1 == 1
 }
 
+// 设备问题码 读取设备实例键上的 Problem 值，0 表示设备状态正常。
+func 设备问题码(实例 string) int {
+	if 实例 == "" {
+		return 0
+	}
+	if v, ok := 读数值(键PCI枚举+`\`+实例, "Problem"); ok {
+		return int(v)
+	}
+	return 0
+}
+
+// 驱动失败原因 针对「驱动未就绪」给出可直接照做的定位说明。
+// 设备号被伪装成 1F06 / 1F07 后仍安装 40HX 专用驱动，Windows 必然报代码 43。
+func 驱动失败原因(伪装 bool) string {
+	实例, 名, 号, 有 := 找40HX()
+	if !有 {
+		return "显卡未出现在设备管理器中（可能已从 PCIe 总线掉线）。请关机后重新冷启动，再检查一次。"
+	}
+	if 号 != "" && 号 != "1F0B" {
+		if !伪装 {
+			return "设备号伪装开关已关闭，但本次开机仍按 " + 号 + " 上报，与 40HX 专用驱动不匹配（代码 43）。" +
+				"请关机后重新冷启动，开机后即恢复原厂 1F0B 与原有驱动。"
+		}
+		return "设备号已被伪装为 " + 号 + "，与当前安装的 40HX 专用驱动不匹配，Windows 因此报代码 43。" +
+			"请安装 NVIDIA 官方 WHQL 驱动（621.40 / 621.47），或在「排查指引」里关闭设备号伪装后冷启动。"
+	}
+	if 码 := 设备问题码(实例); 码 == 43 {
+		return "显卡驱动报告代码 43（" + 名 + "）：驱动加载阶段初始化失败。请先确认本次开机解锁固件已执行、" +
+			"显示解锁开关与 VBIOS 覆盖值已同时写入，再冷启动一次；仍失败时执行「卸载并还原」恢复原状。"
+	} else if 码 != 0 {
+		return "显卡设备状态异常（错误代码 " + strconv.Itoa(码) + "）。请关机后重新冷启动，仍失败时执行「卸载并还原」恢复原状。"
+	}
+	return "显卡驱动未就绪，无法完成验证；请确认驱动正常且无错误代码 43。"
+}
+
 // 有其它显示设备 判断是否存在非 40HX 且未禁用的显示适配器。
 func 有其它显示设备() bool {
 	数 := 0
@@ -349,8 +453,7 @@ func 有其它显示设备() bool {
 		if 描述 == "" {
 			continue
 		}
-		匹配, _ := 读字符串值(路径, "MatchingDeviceId")
-		if strings.Contains(strings.ToUpper(匹配), 显卡匹配) {
+		if 是40HX显示键(路径) {
 			continue
 		}
 		if v, ok := 读数值(路径, "ConfigFlags"); ok && v&1 == 1 {
@@ -364,8 +467,7 @@ func 有其它显示设备() bool {
 func 读显卡驱动版本() string {
 	for _, 子 := range 枚举子键(键显示类) {
 		路径 := 键显示类 + `\` + 子
-		匹配, _ := 读字符串值(路径, "MatchingDeviceId")
-		if !strings.Contains(strings.ToUpper(匹配), 显卡匹配) {
+		if !是40HX显示键(路径) {
 			continue
 		}
 		if v, _ := 读字符串值(路径, "DriverVersion"); v != "" {
@@ -375,7 +477,30 @@ func 读显卡驱动版本() string {
 	return ""
 }
 
-var 链路正则 = regexp.MustCompile(`cur=Gen(\d+)\s+x(\d+)\s+max=Gen(\d+)\s+x(\d+)\s+BAR1=(\d+)`)
+var 链路正则 = regexp.MustCompile(`cur=Gen(\d+)\s+x(\d+)\s+max=Gen(\d+)\s+x(\d+)\s+BAR1=(\d+)(?:.*?gpu=Gen(\d+))?`)
+
+var (
+	系统上限缓存 int
+	系统上限已取 bool
+)
+
+// 系统链路上限 Windows 的 PCI 驱动在设备初始化时读到并缓存的链路能力上限。
+// 显卡驱动的 RM 在这张矿卡上只肯报 Gen1，而显卡在开机阶段已经被固件改写成 Gen3 能力，
+// 系统这份读数才是真实的能力位，判断解锁结果时必须一起参考。
+func 系统链路上限() int {
+	if 系统上限已取 {
+		return 系统上限缓存
+	}
+	脚本 := `$d=Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -like 'PCI\VEN_10DE&DEV_1F0B*' -or $_.InstanceId -like 'PCI\VEN_10DE&DEV_1F06*' -or $_.InstanceId -like 'PCI\VEN_10DE&DEV_1F07*' } | Select-Object -First 1;` +
+		"if($d){$p=Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_PciDevice_MaxLinkSpeed' -ErrorAction SilentlyContinue;if($p){$p.Data}}"
+	结果 := 执行(20*time.Second, "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", 脚本)
+	值, err := strconv.Atoi(strings.TrimSpace(结果.输出))
+	if err != nil || 值 < 0 || 值 > 5 {
+		值 = 0
+	}
+	系统上限缓存, 系统上限已取 = 值, true
+	return 值
+}
 
 func 查询链路() 链路信息 {
 	if _, err := os.Stat(组件路径(组件安装器)); err != nil {
@@ -386,8 +511,23 @@ func 查询链路() 链路信息 {
 	if m == nil {
 		return 链路信息{}
 	}
-	取 := func(i int) int { v, _ := strconv.Atoi(m[i]); return v }
-	return 链路信息{有: true, 代: 取(1), 宽: 取(2), 最高代: 取(3), BAR1MiB: 取(5)}
+	取 := func(i int) int {
+		if i >= len(m) || m[i] == "" {
+			return 0
+		}
+		v, _ := strconv.Atoi(m[i])
+		return v
+	}
+	// 能力上限取三者最大：RM 的链路允许上限 max、RM 的 GPU 侧能力 gpu（固件解锁写入的
+	// 熔丝影子结果，本卡为 Gen3）、以及系统缓存的 DEVPKEY 能力位。
+	上限 := 取(3)
+	if gpu := 取(6); gpu > 上限 {
+		上限 = gpu
+	}
+	if 系统 := 系统链路上限(); 系统 > 上限 {
+		上限 = 系统
+	}
+	return 链路信息{有: true, 代: 取(1), 宽: 取(2), 最高代: 上限, BAR1MiB: 取(5)}
 }
 
 // 链路文本 把链路信息整理成一行可读文本，用于流程日志。
@@ -439,21 +579,32 @@ func 最近固件日志() (string, time.Time, string) {
 	return 最新.Name(), 时刻, string(数据)
 }
 
-// 固件诊断 结合最新固件日志判断本次冷启动固件到底有没有执行、门控有没有打开。
-// 返回一句可直接展示的说明，空串表示固件日志正常且已执行。
-func 固件诊断(请求时刻 time.Time) string {
+// 固件诊断 结合最新固件日志判断本次开机固件到底有没有执行、门控有没有打开。
+// 判定基准是「本次开机时刻」而不是解锁请求时刻：上一次开机写下的日志不能证明这一次执行过，
+// 否则重启后没走固件也会被误报成「已执行」。
+func 固件诊断(请求时刻 time.Time) (string, bool) {
 	名, 时刻, 文本 := 最近固件日志()
 	if 名 == "" {
-		return "读取不到解锁固件日志，无法确认本次开机是否执行过解锁固件。"
+		return "读取不到解锁固件日志（ESP 上的 EFI\\40HX\\LOGS 为空或无法访问），" +
+			"无法确认本次开机是否执行过解锁固件。请重新执行一次「一键解锁」后冷启动。", false
 	}
-	if 请求时刻.IsZero() || 时刻.Before(请求时刻) {
+	基准 := 请求时刻
+	if 开 := 开机时刻(); !开.IsZero() && 开.After(基准) {
+		基准 = 开
+	}
+	// 固件运行在 POST 阶段，日志必然写在 Windows 记录的开机时刻之前，必须留出容差，
+	// 否则每次成功的冷启动都会被误判成「没有执行解锁固件」。
+	const 固件日志容差 = 5 * time.Minute
+	if 基准.IsZero() || 时刻.Before(基准.Add(-固件日志容差)) {
 		return "本次开机没有执行解锁固件（最新固件日志仍是 " + 名 + "，时间 " +
-			时刻.Format("15:04") + "），所以门控没有被打开。"
+			时刻.Format("15:04") + "）：固件启动顺序被重置，解锁固件在进入系统之前没有运行，" +
+			"链路与显示引擎都停留在未解锁状态。请进入 BIOS，把「UEFI: Built-in EFI Shell」" +
+			"设为第一启动项，关闭会重置启动顺序的选项（如有），保存后再次冷启动。", false
 	}
 	if !strings.Contains(文本, "GEN3: RESULT") && !strings.Contains(文本, "GEN3_GATE") {
-		return "解锁固件在 " + 时刻.Format("15:04") + " 执行过（" + 名 + "），但没走到 Gen3 门控阶段。"
+		return "解锁固件在 " + 时刻.Format("15:04") + " 执行过（" + 名 + "），但没走到 Gen3 门控阶段。", true
 	}
-	return ""
+	return "", true
 }
 
 type 蓝屏记录 struct {
